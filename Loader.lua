@@ -10,11 +10,11 @@ local Config = {
     url = "https://luaprot.net/api/v3/loaders/get/06685540002824945767",
     timeout = 30,
     slowAfter = 7,
-    successHold = 1.25,
+    successHold = 2.25,
     errorHold = 5,
     showElapsed = true,
-    panelWidth = 420,
-    panelHeight = 248,
+    panelWidth = 760,
+    panelHeight = 518,
     margin = 16,
     maxScale = 1,
     displayOrder = 1000,
@@ -44,14 +44,14 @@ local rgb = Color3.fromRGB
 local clock = os.clock
 local white = rgb(255,255,255)
 local palette = {
-    ink = rgb(12,12,16),
+    ink = rgb(9,5,15),
     edge = rgb(65,62,78),
-    footer = rgb(19,18,25),
+    footer = rgb(16,9,27),
     track = rgb(49,47,60),
     type = rgb(241,240,246),
     quiet = rgb(168,165,184),
-    lavender = rgb(192,158,255),
-    ultraviolet = rgb(114,65,241),
+    lavender = rgb(189,133,255),
+    ultraviolet = rgb(143,35,255),
     frost = rgb(222,210,255),
     warning = rgb(255,139,146),
     black = rgb(0,0,0),
@@ -273,7 +273,7 @@ local card = group(root,"Card",0,10,width,height)
 card.BackgroundTransparency = 0
 card.BackgroundColor3 = palette.ink
 card.GroupTransparency = 1
-round(card,18)
+round(card,10)
 local outline = create("UIStroke",card,{
     Thickness = 1,
     Color = white,
@@ -285,59 +285,147 @@ gradient(outline,65,{
     {1,palette.lavender},
 })
 
-local hero = surface(card,"Backdrop",0,0,width,177,white)
-gradient(hero,24,{
-    {0,rgb(14,14,20)},
-    {.28,rgb(25,21,40)},
-    {.55,rgb(33,24,58)},
-    {.85,rgb(17,16,26)},
-    {1,palette.ink},
+-- Terminal chrome and a separate, clipped code field.
+local header = surface(card,"Terminal",0,0,width,48,rgb(17,10,27))
+local function mono(parent,name,x,y,w,h,size,color,str,align)
+    local line = label(parent,name,x,y,w,h,size,Enum.Font.Code,color,
+        align or Enum.TextXAlignment.Left)
+    line.Text = str
+    return line
+end
+mono(header,"Prompt",24,0,40,48,23,palette.lavender,">_")
+mono(header,"Path",68,0,380,48,18,palette.type,"better.xyz  /  loader.lua")
+local mode = mono(header,"Mode",width-220,0,194,48,16,palette.lavender,
+    PREVIEW and "[ PREVIEW ]" or "[ STARTING ]",Enum.TextXAlignment.Right)
+surface(header,"Rule",0,47,width,1,rgb(79,39,127))
+
+local hero = surface(card,"Display",0,48,width,268,white)
+hero.ClipsDescendants = true
+gradient(hero,0,{
+    {0,rgb(8,4,14)},
+    {.26,rgb(18,6,35)},
+    {.5,rgb(43,13,78)},
+    {.74,rgb(18,6,35)},
+    {1,rgb(8,4,14)},
+})
+local vignette = surface(hero,"Vignette",0,0,width,268,palette.black)
+fadeEdges(vignette,90,{
+    {0,.16},
+    {.4,.99},
+    {.74,.55},
+    {1,.06},
 })
 
--- Pinstripes follow the slope of the detached blade of the B.
--- Their inner ends leave a clear area around the silhouette.
-local function speedLine(x,y,length,thickness,alpha,flip)
-    local line = surface(
-        hero,"Cut",x,y,length,thickness,
-        palette.lavender,alpha
-    )
-    line.Rotation = -29
-    fadeEdges(line,flip and 180 or 0,{
-        {0,1},
-        {.72,.26},
-        {1,0},
+-- Use a private deterministic generator so decorative symbols never
+-- change the random state used by a game or the loaded Lua.
+local seed = 347
+local function randomInt(n)
+    seed = (seed*48271)%2147483647
+    return math.floor(seed/2147483647*n)
+end
+local alphabet = "0123456789ABCDEF"
+local function symbol()
+    local index = randomInt(#alphabet)+1
+    return alphabet:sub(index,index)
+end
+local streams = {}
+local function streamAt(x,opacity)
+    local count = 5+randomInt(8)
+    local data = {}
+    for i=1,count do
+        data[i] = symbol()
+    end
+    local h = count*16
+    local column = layer(hero,"Hex",x,0,15,h+18)
+    local trail = mono(column,"Trail",0,0,15,h,15,
+        rgb(163,72,255),table.concat(data,"\n"),Enum.TextXAlignment.Center)
+    trail.TextTransparency = opacity
+    fadeEdges(trail,90,{{0,1},{1,0}})
+    local head = mono(column,"Head",0,h,15,18,16,
+        palette.lavender,symbol(),Enum.TextXAlignment.Center)
+    head.TextTransparency = opacity*.74
+    local item = {
+        object = column,
+        x = x,
+        head = head,
+        length = h+18,
+        offset = randomInt(268+h),
+        speed = 24+randomInt(54),
+    }
+    column.Position = px(x,item.offset-item.length)
+    table.insert(streams,item)
+end
+for i=0,10 do
+    local alpha = .22+randomInt(38)/100+i*.021
+    streamAt(9+i*19,alpha)
+    streamAt(width-24-i*19,alpha)
+end
+
+-- Thin CRT lines sit behind the white mark so its edges stay clear.
+for y=0,267,4 do
+    surface(hero,"Scanline",0,y,width,1,palette.black,.76)
+end
+local beam = surface(hero,"Scan",0,0,width,2,rgb(163,81,255),.63)
+fadeEdges(beam,0,{{0,1},{.29,.12},{.5,.62},{.71,.12},{1,1}})
+local function bracket(x,y,dirX,dirY)
+    local dx = dirX<0 and -16 or 0
+    local dy = dirY<0 and -16 or 0
+    surface(hero,"Horizontal",x+dx,y,17,1,palette.lavender,.28)
+    surface(hero,"Vertical",x,y+dy,1,17,palette.lavender,.28)
+end
+for _,side in ipairs({-1,1}) do
+    bracket(center+side*155,19,-side,1)
+    bracket(center+side*155,184,-side,-1)
+end
+
+local console = surface(card,"Console",0,316,width,126,rgb(8,5,13))
+surface(console,"Separator",0,0,width,1,rgb(62,34,92))
+local history = {}
+local rows = {}
+for i=1,4 do
+    local y = 10+(i-1)*26
+    local stamp = mono(console,"Stamp",23,y,114,26,16,palette.quiet,"")
+    local prompt = mono(console,"Prompt",137,y,28,26,19,palette.lavender,"")
+    local message = mono(console,"Entry",165,y,width-190,26,18,palette.type,"")
+    rows[i] = {stamp=stamp,prompt=prompt,message=message}
+end
+local function logEvent(message,tint)
+    table.insert(history,{
+        time = string.format("[%.3fs]",clock()-state.started),
+        message = message,
+        color = tint or palette.type,
     })
+    if #history>4 then
+        table.remove(history,1)
+    end
+    for i,event in ipairs(history) do
+        local row = rows[i]
+        row.stamp.Text = event.time
+        row.prompt.Text = ">"
+        row.message.Text = event.message
+        row.message.TextColor3 = event.color
+        row.message.TextTransparency = i==#history and 0 or .32
+    end
+end
+local lastStream = -1
+local lastChange = -1
+local function updateTerminal(t)
+    if t-lastStream < 1/24 then return end
+    lastStream = t
+    local swap = t-lastChange>.18
+    if swap then lastChange=t end
+    for _,item in ipairs(streams) do
+        local y = (item.offset+t*item.speed)%(268+item.length)-item.length
+        item.object.Position = px(item.x,math.floor(y))
+        if swap then item.head.Text = symbol() end
+    end
+    beam.Position = px(0,math.floor((t*79)%268))
+    if #history>0 then
+        rows[#history].prompt.Text = t%1<.55 and ">" or "_"
+    end
 end
 
-local cuts = {
-    {-66, 59,148, 1,.84},
-    {-38, 67,150, 3,.86},
-    {-46, 81,174,11,.93},
-    {-31,102,142, 1,.67},
-    {-47,123,192, 2,.85},
-    {-29,133,152, 6,.94},
-    {  3,151,106, 1,.81},
-    {320, 33,141, 1,.86},
-    {303, 53,182, 2,.77},
-    {292, 69,174, 9,.92},
-    {327, 82,137, 1,.59},
-    {305,105,199, 3,.89},
-    {343,119,138, 7,.94},
-    {359,134,124, 1,.91},
-}
-for _,row in ipairs(cuts) do
-    speedLine(row[1],row[2],row[3],row[4],row[5],row[1]>center)
-end
-local falloff = surface(hero,"Falloff",0,0,width,177,palette.ink)
-fadeEdges(falloff,90,{
-    {0,.62},
-    {.42,1},
-    {.72,.58},
-    {1,0},
-})
 
--- Traced in the original image's coordinate system. The two contours stay
--- independent so the blade and the bowl can lock together on entry.
 local bodyPath = {
     {"M",401,246},
     {"L",799,246},
@@ -369,8 +457,8 @@ local bladePath = {
     {"L",291,555},
 }
 
-local markWidth = 150
-local markHeight = 82
+local markWidth = 258
+local markHeight = 141
 local function cubic(a,b,c,d,t)
     local u = 1-t
     return u*u*u*a + 3*u*u*t*b + 3*u*t*t*c + t*t*t*d
@@ -465,7 +553,7 @@ local function rasterize(holder,path)
 end
 
 local markX = center-markWidth/2
-local markY = 27
+local markY = 79
 local mark = group(card,"Monogram",markX,markY,markWidth,markHeight)
 local bowl = layer(mark,"Body",0,0,markWidth,markHeight)
 local blade = layer(mark,"Blade",0,0,markWidth,markHeight)
@@ -480,16 +568,16 @@ local polish = gradient(mark,24,{
 })
 
 local word = label(
-    card,"Wordmark",0,116,width,40,29,
+    card,"Wordmark",0,237,width,62,43,
     Enum.Font.GothamBlack,white
 )
 word.RichText = true
-word.Text = '<i>Better<font color="#BC94FF">.xyz</font></i>'
+word.Text = '<i>Better<font color="#BC80FF">.xyz</font></i>'
 
 -- Status strip. The track sweeps while the result is unknown.
 -- It only fills completely on a real completion message.
 local footer = surface(
-    card,"Status",0,177,width,height-177,palette.footer
+    card,"Status",0,442,width,height-442,palette.footer
 )
 local rule = surface(footer,"Divider",0,0,width,1,palette.edge,.48)
 fadeEdges(rule,0,{
@@ -512,23 +600,23 @@ for i=1,3 do
 end
 
 local status = label(
-    footer,"Message",53,16,width-175,26,15,
-    Enum.Font.GothamMedium,palette.type,
+    footer,"Message",57,16,width-210,26,19,
+    Enum.Font.Code,palette.type,
     Enum.TextXAlignment.Left
 )
 local timer = label(
-    footer,"Time",width-116,16,92,26,14,
+    footer,"Time",width-116,16,92,26,18,
     Enum.Font.Code,palette.quiet,
     Enum.TextXAlignment.Right
 )
 
 local railWidth = width-48
 local rail = surface(
-    footer,"Track",24,51,railWidth,3,palette.track,0,2
+    footer,"Track",24,53,railWidth,4,palette.track,0,2
 )
 rail.ClipsDescendants = true
 local streak = surface(
-    rail,"Sweep",-126,0,126,3,white,0,2
+    rail,"Sweep",-126,0,126,4,white,0,2
 )
 gradient(streak,0,{
     {0,palette.track},
@@ -539,7 +627,7 @@ gradient(streak,0,{
 })
 
 local fill = surface(
-    rail,"Confirmed",0,0,0,3,white,0,2
+    rail,"Confirmed",0,0,0,4,white,0,2
 )
 gradient(fill,0,{
     {0,palette.ultraviolet},
@@ -566,17 +654,17 @@ local guidance = {
 }
 
 local panel = surface(
-    card,"Details",0,0,width,177,palette.ink
+    card,"Details",0,48,width,268,palette.ink
 )
 panel.Visible = false
 local title = label(
-    panel,"Header",24,12,width-48,26,17,
+    panel,"Header",32,20,width-64,30,22,
     Enum.Font.GothamBold,palette.type,
     Enum.TextXAlignment.Left
 )
-title.Text = "Better.xyz"
+title.Text = "Better.xyz    /    Event timings"
 local hint = label(
-    panel,"Hint",24,135,width-48,30,14,
+    panel,"Hint",32,212,width-64,30,18,
     Enum.Font.GothamMedium,palette.quiet,
     Enum.TextXAlignment.Left
 )
@@ -586,16 +674,16 @@ local names = {
     "LuaProt connection",
 }
 for index,name in ipairs(names) do
-    local y = 45+(index-1)*29
+    local y = 67+(index-1)*44
     local line = layer(panel,name,24,y,width-48,28)
     local text = label(
-        line,"Step",0,0,200,28,14,
+        line,"Step",8,0,250,28,19,
         Enum.Font.GothamMedium,palette.type,
         Enum.TextXAlignment.Left
     )
     text.Text = name
     local stamp = label(
-        line,"Result",width-202,0,154,28,14,
+        line,"Result",width-210,0,154,28,18,
         Enum.Font.Code,palette.quiet,
         Enum.TextXAlignment.Right
     )
@@ -762,13 +850,17 @@ local function stage(step,message)
     end
     recordStep()
     state.step = step
+    logEvent(message)
+    if not PREVIEW then
+        mode.Text = ({"[ STARTING ]","[ AUTH ]","[ CONNECTING ]"})[step]
+    end
     refreshDetails()
     state.slow = false
     state.changed = clock()
     status.Text = message
     if not MOTION then
         streak.Visible = false
-        fill.Size = px(railWidth*(step-1)/3,3)
+        fill.Size = px(railWidth*(step-1)/3,4)
     end
 end
 
@@ -778,6 +870,9 @@ local function finish(ok,message,seconds)
     end
     recordStep()
     state.finished = true
+    logEvent(message,ok and palette.lavender or palette.warning)
+    mode.Text = ok and "[ READY ]" or "[ ERROR ]"
+    mode.TextColor3 = ok and palette.lavender or palette.warning
     refreshDetails()
     stopAnimation()
     detachCallback()
@@ -788,7 +883,7 @@ local function finish(ok,message,seconds)
         setTimer(seconds)
         timer.TextColor3 = palette.lavender
         animate(fill,.38,{
-            Size = px(railWidth,3),
+            Size = px(railWidth,4),
         })
         animate(polish,.64,{
             Offset = vec(.85,0),
@@ -834,6 +929,7 @@ local function heartbeat()
     setTimer(elapsed)
     if not state.slow and now-state.changed >= Config.slowAfter then
         state.slow = true
+        logEvent("Still waiting for a response",palette.lavender)
         if state.step == 1 then
             status.Text = "Waiting for loader"
         else
@@ -843,6 +939,7 @@ local function heartbeat()
     if not MOTION then
         return
     end
+    updateTerminal(elapsed)
     local phase = (elapsed/1.42)%1
     local position = (railWidth+126)*phase-126
     streak.Position = px(math.floor(position+.5),0)
@@ -890,6 +987,7 @@ local function demo()
         fail(PREVIEW_CASE)
         return
     end
+    logEvent("Simulating LuaProt",palette.lavender)
     callback(1)
     task.wait(1.24)
     if state.closed then
@@ -937,11 +1035,13 @@ local function launch()
         fail("offline")
         return
     end
+    logEvent("Loader received")
     local compiled,run = pcall(loadstring,source)
     if not compiled or type(run) ~= "function" then
         fail("compile")
         return
     end
+    logEvent("Starting LuaProt")
     local started,err = pcall(run)
     if not started then
         fail("runtime")
@@ -960,4 +1060,6 @@ if PREVIEW then
 else
     launch()
 end
+
+
 
