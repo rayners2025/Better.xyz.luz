@@ -1,15 +1,19 @@
-
+-- better.xyz / AFTERGLOW v6 - standalone fullscreen intro (Roblox, Luau)
+-- Select "custom" in LuaProt's notification settings.
+-- PREVIEW works as a Studio LocalScript and never calls the network.
+-- Preview cases: success, fast, offline, compile, runtime, timeout.
 local PREVIEW = false
 local PREVIEW_CASE = "success"
 local MOTION = true
 
 local Config = {
     url = "https://luaprot.net/api/v3/loaders/get/06685540002824945767",
-    blur = 14,
+    blur = 0,          -- try 8 for soft focus; costs GPU
     backgroundTransparency = .16,
     timeout = 30,
     slowAfter = 7,
     introLength = 2.6,
+    loaderDelay = 1.8, -- hold compile/run until the logo has assembled
     successHold = 1.3,
     errorHold = 5,
     displayOrder = 1000,
@@ -43,7 +47,7 @@ local C = {
 
 local state = {
     started = clock(), step = 0, closed = false, finished = false,
-    connections = {}, previous = env.LP_CUSTOM_LOADER,
+    building = true, connections = {}, previous = env.LP_CUSTOM_LOADER,
 }
 local callback, shutdown
 
@@ -81,7 +85,17 @@ env[slot] = shutdown
 connect(gui.Destroying, cleanup)
 
 ----------------------------------------------------------------- scene
+-- building yields after a few ms so no single frame carries the whole cost
+local sliceStart = clock()
+local function breathe()
+    if state.building and clock() - sliceStart > .004 then
+        task.wait()
+        sliceStart = clock()
+    end
+end
+
 local function frame(holder, x, y, w, h, color, alpha, z)
+    breathe()
     return create("Frame", holder, {
         Position = px(x, y), Size = px(w, h), BorderSizePixel = 0,
         BackgroundColor3 = color, BackgroundTransparency = alpha or 0, ZIndex = z or 1,
@@ -102,6 +116,7 @@ local stage = frame(gui, 0, 0, 1440, 810, C.night, 1, 2)
 stage.AnchorPoint = Vector2.new(.5, .5)
 stage.Position = UDim2.fromScale(.5, .5)
 local scale = create("UIScale", stage, {})
+stage.Visible = false
 
 if Config.blur > 0 then
     pcall(function()
@@ -217,9 +232,20 @@ local K = .78
 local function build(polys, x, step, top, bottom)
     local group = {holder = frame(stage, x, 425, 1, 1, C.night, 1, 6), items = {}, alpha = 0}
     group.holder.Visible = false
+    local open = {}
     scan(polys, 190 * K, step, function(hx, hy, w)
-        local color = top:Lerp(bottom, math.clamp(hy / (146 * K), 0, 1))
-        group.items[#group.items + 1] = frame(group.holder, hx, hy, w, step + .6, color, 1)
+        local color = top:Lerp(bottom, math.clamp(math.floor(hy / 24) * 24 / (146 * K), 0, 1))
+        local left, width = math.floor(hx + .5), math.floor(w + .5)
+        local key = left .. ":" .. width .. ":" .. math.floor(hy / 24)
+        local run = open[key]
+        if run and hy - run.bottom < .5 then
+            run.bottom = hy + step
+            run.item.Size = px(width, run.bottom - run.top + .6)
+        else
+            local item = frame(group.holder, left, hy, width, step + .6, color, 1)
+            open[key] = {item = item, top = hy, bottom = hy + step}
+            group.items[#group.items + 1] = item
+        end
     end)
     return group
 end
@@ -239,8 +265,6 @@ for i = 1, 10 do
     local accent = i > 6
     letters[i] = {
         x = x, delay = 1.05 + i * .065,
-        cyan = build(polys, x, 9, C.cyan, C.cyan),
-        magenta = build(polys, x, 9, C.magenta, C.magenta),
         main = build(polys, x, LOW and 5 or 4, accent and C.lilac or C.white, accent and C.deep or C.lilac),
     }
     letters[i].main.holder.ZIndex = 7
@@ -313,8 +337,8 @@ local tiltX, tiltY = 0, 0
 local EFFECTS = {
     -- the curated look
     nebula = true, rays = true, starfield = true, grid = true, portal = true,
-    orbits = not LOW, ticks = true, visualizer = not LOW, bootlog = true,
-    brackets = true, comets = not LOW, lightning = true, debris = true,
+    orbits = false, ticks = true, visualizer = false, bootlog = true,
+    brackets = true, comets = false, lightning = true, debris = true,
     confetti = true, fireworks = true, glitch = true, cursor = true,
     ripples = true, vignette = true, snow = os.date("*t").month == 12,
     -- heavy or busy: off unless you want them
@@ -1226,7 +1250,7 @@ local function render(dt)
         end
     end
 
-    -- letters drop with overshoot and colour split
+    -- letters drop with overshoot
     local glitch = 0
     if state.failed then
         local age = now - state.failedAt
@@ -1236,15 +1260,9 @@ local function render(dt)
         local age = t - l.delay
         local u = clamp(age / .5)
         local y = 425 - 90 * (1 - back(u)) - gone * (90 + i * 14)
-        local split = 16 * (1 - out(age / .7)) + math.abs(glitch)
         local alpha = clamp(age / .18) * (1 - leave)
         l.main.holder.Position = px(l.x + glitch, y)
         setAlpha(l.main, alpha)
-        l.cyan.holder.Position = px(l.x - split, y)
-        l.magenta.holder.Position = px(l.x + split, y)
-        local ghost = split > .3 and alpha * .65 or 0
-        setAlpha(l.cyan, ghost)
-        setAlpha(l.magenta, ghost)
     end
 
     -- impact: flash, shockwave, shake, sparks
@@ -1395,6 +1413,9 @@ local function launch()
     if state.closed or state.finished then return end
     if not downloaded or type(source) ~= "string" or source == "" then fail("offline") return end
     log("Loader received")
+    local hold = MOTION and Config.loaderDelay - (clock() - state.started) or 0
+    if hold > 0 then task.wait(hold) end
+    if state.closed or state.finished then return end
     local compiled, run = pcall(loadstring, source)
     if not compiled or type(run) ~= "function" then fail("compile") return end
     log("Starting LuaProt")
@@ -1405,6 +1426,10 @@ local function launch()
     end
 end
 
+state.building = false
+if state.closed then return end
+stage.Visible = true
+state.started = clock()
 advance(1, PREVIEW and "Preview" or "Starting up")
 connect(RunService.RenderStepped, render)
 render(0)
