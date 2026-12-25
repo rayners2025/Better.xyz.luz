@@ -8,6 +8,10 @@ local MOTION = true
 
 local Config = {
     url = "https://luaprot.net/api/v3/loaders/get/06685540002824945767",
+    blur = 6, -- set to 0 to disable soft focus
+    backgroundTransparency = .22,
+    trails = 32,
+    pattern = 1,
     timeout = 30,
     slowAfter = 7,
     successHold = 1.4,
@@ -93,6 +97,8 @@ local function cleanup()
         return
     end
     state.closed = true
+    if state.blur then state.blur:Destroy() state.blur=nil end
+    if state.image then state.image:Destroy() state.image=nil end
     stopAnimation()
     detachCallback()
     for _,link in ipairs(state.connections) do
@@ -228,10 +234,18 @@ end
 sharedEnv[slot] = shutdown
 connect(gui.Destroying,cleanup)
 
--- The artwork is stored at the end as lookup data. Only one set of
--- objects is created, then repositioned for the entire sequence.
-local function assemble(art, getClip)
-local screen = surface(gui,"Midnight",0,0,0,0,rgb(4,2,10))
+-- Compiled motion routines are defined at the end. Only the selected one runs.
+local function assemble(fields,fieldNames)
+local screen=surface(gui,"Midnight",0,0,0,0,rgb(4,2,10),Config.backgroundTransparency)
+if Config.blur>0 then
+    pcall(function()
+        local blur=create("BlurEffect",game:GetService("Lighting"),{
+            Name="BetterXYZ_SoftFocus",
+            Size=math.min(20,Config.blur),
+        })
+        state.blur=blur
+    end)
+end
 screen.Size = UDim2.fromScale(1,1)
 local stageRoot = layer(gui,"Afterglow",0,0,1440,810)
 stageRoot.AnchorPoint=vec(.5,.5)
@@ -245,46 +259,10 @@ local function glow(name,y,h,color,alpha)
     return f
 end
 glow("Ambient",0,810,rgb(63,14,128),.64)
-glow("Ultraviolet",313,289,rgb(115,34,220),.78)
+local edgeGlow=glow("Ultraviolet",313,289,rgb(115,34,220),.78)
 glow("Horizon",448,65,rgb(162,91,251),.89)
-local vignette=surface(stageRoot,"Vignette",0,0,1440,810,rgb(4,2,10))
+local vignette=surface(stageRoot,"Vignette",0,0,1440,810,rgb(4,2,10),.56)
 fadeEdges(vignette,0,{{0,0},{.22,.9},{.5,1},{.78,.9},{1,0}})
-
--- Long exposure trails follow a projected elliptical orbit.
-local particles=layer(stageRoot,"Particles",0,0,1440,810)
-particles.ClipsDescendants=true
-local pool={}
-local clip=getClip()
-assert(#clip==19200,"Incomplete motion data")
-local tones={rgb(241,216,255),rgb(161,88,255),rgb(112,66,233),rgb(209,153,255)}
-for i=1,128 do
-    local item=surface(particles,"Trail",0,0,1,1,tones[(i-1)%4+1],1)
-    item.AnchorPoint=vec(.5,.5)
-    fadeEdges(item,0,{{0,1},{.74,.26},{1,0}})
-    pool[i]=item
-end
-local lastFrame=-1
-local function drawTrails(time)
-    local f=math.min(149,math.floor(time*30))
-    if f==lastFrame then return end
-    lastFrame=f
-    for i=1,128 do
-        local p=clip[f*128+i]
-        local opacity=p%128
-        p=math.floor(p/128)
-        local angle=(p%1024-511)/160
-        p=math.floor(p/1024)
-        local length=p%1024/4
-        p=math.floor(p/1024)
-        local y=p%8192/2-1400
-        local x=math.floor(p/8192)/2-1100
-        local bar=pool[i]
-        bar.Position=px(x,y)
-        bar.Rotation=math.deg(angle)
-        bar.Size=px(length,i%4==1 and 3 or 2)
-        bar.BackgroundTransparency=1-opacity/100
-    end
-end
 
 local function clamp(x)
     return math.max(0,math.min(1,x))
@@ -296,104 +274,383 @@ end
 local function ease(x)
     return 1-(1-clamp(x))^4
 end
--- Independent strips make each glyph converge from three directions.
-local function shape(name,data,isLogo,isAccent)
-    local bands={ink={},lit=false}
-    for j=1,3 do
-        bands[j]=layer(stageRoot,name..j,0,0,1,1)
-        bands[j].Visible=false
+-- Flatten only the curves used by the wordmark. Paths share the same
+-- coordinate system as the original Afterglow artwork.
+local function trace(path,logo)
+    local tokens={}
+    local normalized=path:gsub("(%a)"," %1 ")
+    for tok in normalized:gmatch("%S+") do
+        tokens[#tokens+1]=tonumber(tok) or tok
     end
-    for _,r in ipairs(data) do
-        local x,y,w,h = r[1],r[2],r[3],r[4]
-        local ink
-        if isLogo then
-            ink=rgb(254-math.floor(y*.23),250-math.floor(y*.41),255)
-        elseif isAccent then
-            ink=rgb(240-math.floor(y*.67),188-math.floor(y*.86),255)
+    local cursor=1
+    local polygons={}
+    local poly
+    local x,y=0,0
+    local function read()
+        local v=tokens[cursor]
+        cursor=cursor+1
+        return v
+    end
+    local function emit(a,b)
+        x,y=a,b
+        if logo then
+            a,b=(a-291)*.46,(b-246)*.46
         else
-            ink=rgb(255-math.floor(y*.14),255-math.floor(y*.19),255)
+            a=a+(143-b)*.207
         end
-        local band=y<67 and 1 or (y<109 and 2 or 3)
-        local stripe=surface(bands[band],"Ink",x,y,w,h,ink)
-        if not isLogo then
-            table.insert(bands.ink,{object=stripe,color=ink,row=y})
+        poly[#poly+1]={a,b}
+    end
+    for tokenIndex=1,#tokens do
+        local cmd=read()
+        if not cmd then break end
+        if cmd=="M" then
+            poly={}
+            polygons[#polygons+1]=poly
+            emit(read(),read())
+        elseif cmd=="L" then
+            emit(read(),read())
+        elseif cmd=="Q" or cmd=="C" then
+            local x0,y0=x,y
+            local x1,y1=read(),read()
+            local x2,y2=read(),read()
+            local x3,y3
+            if cmd=="C" then
+                x3,y3=read(),read()
+            end
+            for j=1,24 do
+                local t=j/24
+                local u=1-t
+                if cmd=="Q" then
+                    emit(x0*u*u+2*x1*t*u+x2*t*t,
+                         y0*u*u+2*y1*t*u+y2*t*t)
+                else
+                    emit(x0*u^3+3*x1*t*u*u+3*x2*u*t*t+x3*t^3,
+                         y0*u^3+3*y1*t*u*u+3*y2*u*t*t+y3*t^3)
+                end
+            end
+        elseif cmd~="Z" then
+            error("Invalid internal contour")
         end
     end
-    return bands
-end
-local function place(bands,x,y,age,direction)
-    if age<0 then
-        for _,item in ipairs(bands) do item.Visible=false end
-        return
+    local hits={}
+    for _,polygon in ipairs(polygons) do
+        local previous=polygon[#polygon]
+        for _,point in ipairs(polygon) do
+            local a,b=previous,point
+            if a[2]>b[2] then a,b=b,a end
+            local first=math.ceil(a[2]-.5)
+            local last=math.ceil(b[2]-.5)-1
+            for row=first,last do
+                local bucket=hits[row] or {}
+                hits[row]=bucket
+                local f=(row+.5-a[2])/(b[2]-a[2])
+                bucket[#bucket+1]=a[1]+(b[1]-a[1])*f
+            end
+            previous=point
+        end
     end
-    for j,item in ipairs(bands) do
-        local u=age-(j-1)*.029
-        item.Visible=u>=0
-        local drift=(1-ease(u/.34))*direction
-        local dx=drift*(j==2 and -78 or 92)
-        local dy=math.sin(clamp(u/.33)*math.pi)*drift*16
-        item.Position=px(math.floor(x+dx+.5),math.floor(y+dy+.5))
+    local spans={}
+    for row=0,187 do
+        local bucket=hits[row]
+        if bucket then
+            table.sort(bucket)
+            for i=1,#bucket-1,2 do
+                local first=math.floor(bucket[i]+.5)
+                local count=math.floor(bucket[i+1]+.5)-first
+                if count>0 then
+                    spans[#spans+1]={first,row,count}
+                end
+            end
+        end
     end
+    return spans
 end
-local emblem=shape("Body",art[1],true,false)
-local blade=shape("Blade",art[2],true,false)
+
+local outlines={
+    ["body"]="M 401 246 L 799 246 C 848 246 889 274 888 317 C 888 354 855 388 811 399 C 853 405 882 431 880 470 C 877 528 820 573 725 573 L 353 573 L 489 492 L 729 492 C 747 492 765 482 765 467 C 765 453 751 445 735 445 L 578 445 L 709 362 L 745 362 C 757 362 767 353 767 342 C 767 330 757 322 745 322 L 481 322 L 401 246",
+    ["blade"]="M 291 555 L 295 547 L 473 366 C 476 363 479 362 484 362 L 635 362 L 545 417 L 291 555",
+    ["b"]="M0 0 L39 0 L39 43 Q52 31 72 31 C105 31 126 55 126 88 C126 123 103 146 73 146 Q50 146 36 131 L36 143 L0 143 Z M38 89 C38 122 87 122 87 89 C87 55 38 55 38 89 Z",
+    ["e"]="M120 97 L39 97 Q42 117 66 117 Q82 117 94 105 L116 125 Q98 146 63 146 C23 146 0 122 0 89 C0 56 26 31 62 31 Q125 31 120 97 Z M39 76 L84 76 Q80 59 62 59 Q44 59 39 76 Z",
+    ["t"]="M17 5 L56 5 L56 34 L87 34 L87 64 L56 64 L56 98 Q56 117 78 111 L86 109 L86 140 Q74 146 58 146 Q17 146 17 106 L17 64 L0 64 L0 34 L17 34 Z",
+    ["r"]="M0 34 L38 34 L38 51 Q51 29 81 32 L81 70 Q39 67 39 99 L39 143 L0 143 Z",
+    ["."]="M0 124 C0 95 43 95 43 124 C43 153 0 153 0 124 Z",
+    ["x"]="M0 34 L46 34 L66 63 L87 34 L131 34 L89 87 L132 143 L86 143 L65 112 L42 143 L0 143 L42 87 Z",
+    ["y"]="M0 34 L43 34 L68 98 L93 34 L134 34 L84 151 Q70 189 29 187 L6 183 L14 151 Q40 160 47 142 Z",
+    ["z"]="M4 34 L112 34 L112 59 L57 112 L113 112 L113 143 L0 143 L0 118 L55 65 L4 65 Z",
+}
+local name="better.xyz"
+local masks={}
+local function spans(symbol)
+    if not masks[symbol] then
+        masks[symbol]=trace(outlines[symbol],#symbol>1)
+    end
+    return masks[symbol]
+end
+
+-- A single small texture holds the two logo components and eight glyphs.
+-- Each row is filled in native buffer operations without creating UI nodes.
+local atlas
+local rects={}
+local function buildAtlas()
+    if not buffer or not Content or not Content.fromObject then return end
+    local size=vec(704,592)
+    local service=game:GetService("AssetService")
+    local image=service:CreateEditableImage({Size=size})
+    if not image then return end
+    state.image=image
+    local data=buffer.create(704*592*4)
+    local names={"body","blade","b","e","t","r",".","x","y","z"}
+    for i,symbol in ipairs(names) do
+        local logo=i<=2
+        local x=logo and (i-1)*296+4 or (i-3)%4*176+1
+        local y=logo and 3 or 166+math.floor((i-3)/4)*205
+        local width=logo and 278 or 174
+        local height=logo and 154 or 189
+        rects[symbol]={offset=vec(x,y),size=vec(width,height),w=width,h=height}
+        for _,row in ipairs(spans(symbol)) do
+            local start=row[1]+(logo and 0 or 12)
+            local offset=((y+row[2])*704+x+start)*4
+            assert(start>=0 and start+row[3]<=width,"Atlas boundary")
+            buffer.fill(data,offset,255,row[3]*4)
+        end
+    end
+    image:WritePixelsBuffer(vec(0,0),size,data)
+    local content=Content.fromObject(image)
+    local probe=create("ImageLabel",nil,{ImageContent=content})
+    probe:Destroy()
+    atlas=content
+end
+local atlasOK=pcall(buildAtlas)
+if not atlasOK and state.image then
+    state.image:Destroy()
+    state.image=nil
+    atlas=nil
+end
+
 local xs={162,295,422,515,607,737,812,862,1000,1140}
 local keys={1.15,1.31,1.49,1.62,1.79,1.96,2.28,2.42,2.59,2.76}
+local widths={126,121,87,87,121,81,43,132,134,113}
+local effects={
+    index=math.max(1,math.min(#fields,Config.pattern)),
+    active=Config.trails,
+    fps=30,
+    nextFrame=0,
+    slowTime=0,
+    lastRender=nil,
+    quality=1,
+}
+local pool={}
+local points={}
+local seed=1037
+local function random()
+    seed=(seed*16807)%2147483647
+    return seed/2147483647
+end
+local particles=layer(stageRoot,"Particles",0,0,1440,810)
+particles.ClipsDescendants=true
+local function populate()
+    local width=gui.AbsoluteSize.X
+    local count=math.max(0,math.min(64,math.floor(Config.trails)))
+    if width>0 and width<850 then count=math.min(count,18) end
+    effects.active=count
+    for i=1,count do
+        local item=surface(particles,"Trail",0,0,1,1,palette.lavender,1)
+        item.AnchorPoint=vec(.5,.5)
+        if i%2==0 then
+            fadeEdges(item,0,{{0,1},{.74,.26},{1,0}})
+        end
+        pool[i]=item
+        local source=spans(i%2==1 and "body" or "blade")
+        local row=source[1+math.floor(random()*#source)]
+        local theta=random()*math.pi*2
+        local distance=540+random()*550
+        points[i]={
+            x=row[1]+random()*row[3]-137,
+            y=row[2]-75,
+            entryX=math.cos(theta)*distance,
+            entryY=math.sin(theta)*distance*.77,
+            delay=random()*.26,
+            phase=(i-1)*2.39996,
+            radius=random(),
+            depth=random(),
+            spin=i%2==1 and -1 or 1,
+        }
+    end
+end
+local function setBudget(count,rate)
+    effects.active=math.min(#pool,count)
+    effects.fps=rate
+    for i=effects.active+1,#pool do pool[i].Visible=false end
+end
+local function adapt(dt)
+    if not dt or dt<=0 or dt>1 or effects.quality>=3 then return end
+    if dt>.039 then
+        effects.slowTime=effects.slowTime+dt
+    else
+        effects.slowTime=math.max(0,effects.slowTime-dt*.6)
+    end
+    if effects.slowTime<.32 then return end
+    effects.quality=effects.quality+1
+    effects.slowTime=0
+    if effects.quality==2 then
+        setBudget(math.min(14,math.floor(effects.active*.55)),20)
+    else
+        setBudget(0,15)
+    end
+end
+
+local function sample(point,t,field)
+    local age=t-point.delay
+    local gather=clamp(age/.59)
+    local inward=(1-gather)^3
+    local slope=age>0 and -3*(1-gather)^2/.59 or 0
+    local x=point.x+inward*(point.entryX-point.x)
+    local y=point.y+inward*(point.entryY-point.y)
+    local dx=slope*(point.entryX-point.x)
+    local dy=slope*(point.entryY-point.y)
+    local lens=1
+    if age>.86 then
+        local px1,py1,vx,vy,z=field(t,point.phase,point.radius,point.depth,point.spin)
+        local q=clamp((age-.86)/.88)
+        local u=smooth(q)
+        local speed=6*q*(1-q)/.88
+        dx=(1-u)*dx+u*vx+speed*(px1-x)
+        dy=(1-u)*dy+u*vy+speed*(py1-y)
+        x=x+(px1-x)*u
+        y=y+(py1-y)*u
+        lens=z
+    end
+    return x+720,y+395,dx,dy,lens
+end
+
+local function drawTrails(t)
+    if t<effects.nextFrame then return end
+    effects.nextFrame=t+1/effects.fps-.001
+    local field=fields[effects.index]
+    local fadeIn=smooth(t/.18)
+    local fadeOut=1-.74*smooth((t-4.28)/.94)
+    local alpha=fadeIn*fadeOut
+    if t>.63 then alpha=alpha*(.26+.74*smooth((t-.92)/.44)) end
+    for i=1,effects.active do
+        local p=points[i]
+        local bar=pool[i]
+        local x,y,dx,dy,lens=sample(p,t,field)
+        local inside=x>-115 and x<1555 and y>-80 and y<890
+        if bar.Visible~=inside then bar.Visible=inside end
+        if inside then
+            local speed=math.sqrt(dx*dx+dy*dy)
+            local length=math.min(224,2+speed*.052)
+            local intensity=(.42+.53*p.depth)*(.84+.16*math.cos(4*t+p.phase))
+            local opacity=clamp(alpha*intensity*lens)
+            bar.Position=px(x,y)
+            bar.Rotation=math.deg(math.atan2(dy,dx))
+            bar.Size=px(length,i%4==1 and 3 or 2)
+            bar.BackgroundTransparency=1-opacity
+        end
+    end
+end
+
+local function makeShape(symbol,index)
+    local part=layer(stageRoot,"Shape"..index,0,0,1,1)
+    part.Visible=false
+    local logo=index<1
+    local ink
+    if atlas then
+        local r=rects[symbol]
+        ink=create("ImageLabel",part,{
+            Name="Artwork",
+            BackgroundTransparency=1,
+            ImageContent=atlas,
+            Position=px(logo and 0 or -12,0),
+            ImageRectOffset=r.offset,
+            ImageRectSize=r.size,
+            Size=px(r.w,r.h),
+        })
+    elseif logo then
+        -- Low-cost fallback when a client cannot allocate an editable image.
+        -- One bar per three design pixels, with complete first and last edges.
+        for _,row in ipairs(spans(symbol)) do
+            if row[2]%3==1 then
+                local color=rgb(250-math.floor(row[2]*.2),246-math.floor(row[2]*.35),255)
+                surface(part,"Logo",row[1],row[2]-1,row[3],3,color)
+            end
+        end
+    else
+        local w=widths[index]
+        ink=label(part,"Letter",-43,-32,w+102,204,177,Enum.Font.GothamBlack,white)
+        ink.RichText=true
+        ink.Text="<i>"..symbol.."</i>"
+        if index==7 then ink.TextSize=154 end
+    end
+    local paint
+    if ink then
+        local base=logo and rgb(213,182,255) or rgb(215,207,255)
+        paint=gradient(ink,68,{{0,white},{.36,white},{1,base}})
+    end
+    return {part=part,paint=paint,index=index}
+end
+local emblem=makeShape("body",0)
+local blade=makeShape("blade",-1)
 local letters={}
 for i=1,10 do
-    letters[i]=shape("Letter"..i.."_",art[i+2],false,i>6)
+    letters[i]=makeShape(name:sub(i,i),i)
 end
-local function light(x,y,w,h)
-    local line=surface(stageRoot,"Light",x,y,w,h,rgb(223,196,255))
+local function move(shape,x,y,age,direction)
+    local item=shape.part
+    if age<0 then
+        if item.Visible then item.Visible=false end
+        shape.done=false
+        return
+    end
+    if shape.done and age>.46 then return end
+    if not item.Visible then item.Visible=true end
+    local u=clamp(age/.38)
+    local travel=(1-u)^4
+    local offset=travel*direction*118
+    local lift=(shape.index>0 and 42 or -17)*travel
+    local recoil=math.sin(u*math.pi)*5*(1-u)
+    item.Position=px(math.floor(x+offset+.5),math.floor(y+lift-recoil+.5))
+    if shape.index>0 and age>.46 then shape.done=true end
+end
+local function light(w,h)
+    local line=surface(stageRoot,"Light",0,0,w,h,rgb(223,196,255))
     fadeEdges(line,0,{{0,1},{.5,0},{1,1}})
     return line
 end
-local slash=light(0,400,304,2)
-local sweep=light(0,407,134,1)
-local halo=light(0,0,240,6)
--- Move a narrow specular highlight through the lettering, then restore its original colours.
-local function reflect(letter,t)
-    if t<0 or t>.36 then
-        if letter.lit then
-            for _,stripe in ipairs(letter.ink) do
-                stripe.object.BackgroundColor3=stripe.color
-            end
+local slash=light(304,2)
+local sweep=light(134,1)
+local halo=light(240,5)
+local function title(t)
+    local y=320-172*smooth((t-.87)/.61)
+    move(emblem,583,y,t-.48,1)
+    move(blade,583,y,t-.55,-1)
+    for i,letter in ipairs(letters) do
+        move(letter,xs[i],365,t-keys[i],1)
+        local shine=(t-3.08-(i-1)*.078)/.36
+        if letter.paint and shine>=0 and shine<1 then
+            letter.paint.Offset=vec(.68*math.sin(math.pi*shine),0)
+            letter.lit=true
+        elseif letter.lit then
+            letter.paint.Offset=vec(0,0)
             letter.lit=false
         end
-        return
-    end
-    letter.lit=true
-    for _,stripe in ipairs(letter.ink) do
-        local pos=math.abs(t-.08-stripe.row*.00092)
-        local amount=.84*(1-smooth(pos/.095))
-        stripe.object.BackgroundColor3=stripe.color:Lerp(white,amount)
-    end
-end
-local function title(t)
-    local up=smooth((t-.87)/.61)
-    local y=320-172*up
-    place(emblem,583,y,t-.48,1)
-    place(blade,583,y,t-.55,-1)
-    for i=1,10 do
-        local age=t-keys[i]
-        local lift=42*(1-ease(age/.42))
-        place(letters[i],xs[i],365+lift,age,1)
-        reflect(letters[i],t-3.08-(i-1)*.078)
     end
     local u=clamp((t-1.08)/2.04)
     local x=106+1237*u
     slash.Visible=u>0 and u<1
     sweep.Visible=slash.Visible
-    slash.Position=px(x-152,491)
-    sweep.Position=px(x-67,497)
-    slash.BackgroundTransparency=1-.77*math.sin(math.pi*u)
+    if slash.Visible then
+        slash.Position=px(x-152,491)
+        sweep.Position=px(x-67,497)
+        slash.BackgroundTransparency=1-.77*math.sin(math.pi*u)
+    end
     local glint=clamp((t-.56)/.55)
     halo.Visible=glint>0 and glint<1
-    halo.Position=px(600,395)
-    halo.Size=px(240,3+math.sin(glint*math.pi)*5)
-    halo.BackgroundTransparency=1-math.sin(glint*math.pi)*.81
+    if halo.Visible then
+        halo.Position=px(600,395)
+        halo.BackgroundTransparency=1-math.sin(glint*math.pi)*.81
+    end
 end
-
 local function mono(name,x,y,w,h,size,text,color,align)
     local l=label(stageRoot,name,x,y,w,h,size,Enum.Font.Code,color,align)
     l.Text=text
@@ -426,9 +683,159 @@ end
 connect(gui:GetPropertyChangedSignal("AbsoluteSize"),fit)
 fit()
 
+-- Controls are local to the splash. Replay never repeats the remote call.
+local themes={
+    {name="Violet",accent=rgb(169,84,255),light=rgb(235,208,255),dark=rgb(91,20,237)},
+    {name="Ice",accent=rgb(32,182,255),light=rgb(218,251,255),dark=rgb(6,92,240)},
+    {name="Orchid",accent=rgb(244,75,176),light=rgb(255,223,243),dark=rgb(168,23,142)},
+    {name="Jade",accent=rgb(52,211,161),light=rgb(222,255,238),dark=rgb(2,110,97)},
+}
+local themeIndex=1
+local function applyTheme()
+    local theme=themes[themeIndex]
+    for i=7,10 do
+        local paint=letters[i].paint
+        if paint then
+            paint.Color=ColorSequence.new({
+                ColorSequenceKeypoint.new(0,theme.light),
+                ColorSequenceKeypoint.new(.68,theme.accent),
+                ColorSequenceKeypoint.new(1,theme.dark),
+            })
+        end
+    end
+    for i,bar in ipairs(pool) do
+        bar.BackgroundColor3=i%3==1 and theme.light or theme.accent
+    end
+    if not state.failed then fill.BackgroundColor3=theme.accent end
+    pulse.BackgroundColor3=theme.light
+    slash.BackgroundColor3=theme.light
+    edgeGlow.BackgroundColor3=theme.dark
+end
+if MOTION then populate() end
+applyTheme()
+
+local function button(holder,name,text,x,w,action)
+    local item=create("TextButton",holder,{
+        Name=name,
+        Size=px(w,48),
+        Position=px(x,0),
+        BackgroundTransparency=.29,
+        BackgroundColor3=rgb(20,14,33),
+        BorderSizePixel=0,
+        Font=Enum.Font.Code,
+        TextSize=20,
+        Text=text,
+        TextColor3=palette.frost,
+        Selectable=true,
+    })
+    round(item,8)
+    connect(item.Activated,function()
+        if state.closed or state.exiting then return end
+        action(item)
+    end)
+    return item
+end
+
+local tray=layer(stageRoot,"Tray",175,726,1090,48)
+local controls=layer(tray,"Effects",0,0,1090,48)
+controls.Visible=false
+local function hold()
+    state.untilTime=clock()+(controls.Visible and 8 or .35)
+end
+local function replay()
+    particles.Visible=true
+    state.reveal=clock()
+    effects.nextFrame=0
+    state.lastTitle=-1
+    state.untilTime=state.reveal+5
+    for _,letter in ipairs(letters) do
+        letter.done=false
+    end
+    if not MOTION then
+        MOTION=true
+        if #pool==0 then
+            populate()
+            applyTheme()
+        end
+        if not state.finished then
+            fill.Size=px(0,3)
+            pulse.Visible=true
+        end
+    end
+end
+local trigger=button(tray,"Settings","Effects",464,162,function(item)
+    controls.Visible=true
+    item.Visible=false
+    hold()
+end)
+local selected
+local function choose(step)
+    effects.index=1+((effects.index-1+step)%#fields)
+    selected.Text=fieldNames[effects.index]
+    effects.nextFrame=0
+    if not MOTION then replay() end
+    hold()
+end
+local motionButton
+button(controls,"Previous","<",0,60,function()
+    choose(-1)
+    motionButton.Text="Motion on"
+end)
+selected=button(controls,"Pattern",fieldNames[effects.index],68,222,function()
+    choose(1)
+    motionButton.Text="Motion on"
+end)
+button(controls,"Next",">",298,60,function()
+    choose(1)
+    motionButton.Text="Motion on"
+end)
+button(controls,"Color",themes[1].name,366,148,function(item)
+    themeIndex=themeIndex%#themes+1
+    item.Text=themes[themeIndex].name
+    applyTheme()
+    hold()
+end)
+motionButton=button(controls,"Motion",MOTION and "Motion on" or "Motion off",522,180,function(item)
+    if MOTION then
+        MOTION=false
+        particles.Visible=false
+        pulse.Visible=false
+        if not state.finished then fill.Size=px(150*(state.step-1),3) end
+        title(4.2)
+        caption.MaxVisibleGraphemes=-1
+    else
+        replay()
+    end
+    item.Text=MOTION and "Motion on" or "Motion off"
+    hold()
+end)
+button(controls,"Replay","Replay",710,170,function()
+    replay()
+    motionButton.Text="Motion on"
+end)
+button(controls,"Done","Done",888,160,function()
+    controls.Visible=false
+    trigger.Visible=true
+    hold()
+end)
+local function arrange()
+    local view=gui.AbsoluteSize
+    if view.Y>view.X then
+        tray.Position=px(175,818)
+    else
+        tray.Position=px(175,726)
+    end
+end
+connect(gui:GetPropertyChangedSignal("AbsoluteSize"),arrange)
+arrange()
 local function dismiss()
     if state.closed or state.exiting then return end
+    if state.untilTime then
+        local waitFor=state.untilTime-clock()
+        if waitFor>0 then later(math.min(.35,waitFor),dismiss) return end
+    end
     state.exiting=true
+    if state.blur then animate(state.blur,.24,{Size=0}) end
     stopAnimation()
     if MOTION then
         local shutter=surface(gui,"Blackout",0,0,0,0,palette.black,1)
@@ -457,21 +864,35 @@ local function stage(step,message)
         fill.Size=px((step-1)*150,3)
     end
 end
-local function heartbeat()
+local function heartbeat(dt)
     if state.closed or state.exiting then return end
     local now=clock()
     local elapsed=now-state.started
-    if elapsed-state.lastTick<1/65 then return end
-    state.lastTick=elapsed
-    local t=MOTION and elapsed or 3.82
-    if not state.artDone then
+    local t=now-(state.reveal or state.started)
+    if MOTION then adapt(dt) end
+    local interval=MOTION and 1/60 or .18
+    if now-state.lastTick<interval-.0005 then return end
+    state.lastTick=now
+    if MOTION and effects.active>0 and (t<5.2 or controls.Visible) then
         drawTrails(t)
-        title(t)
-        caption.MaxVisibleGraphemes=math.floor(#captionText*clamp((t-2.86)/.6))
-        if t>=5 or not MOTION then state.artDone=true end
+    else
+        particles.Visible=false
+    end
+    if MOTION and effects.active>0 and (t<5.2 or controls.Visible) and not particles.Visible then
+        particles.Visible=true
+    end
+    if not state.lastTitle or state.lastTitle<4.3 then
+        local animationTime=MOTION and t or 4.4
+        title(animationTime)
+        caption.MaxVisibleGraphemes=math.floor(#captionText*clamp((animationTime-2.86)/.6))
+        state.lastTitle=animationTime
     end
     if state.finished then return end
-    timer.Text=string.format("%.2f s",elapsed)
+    local stamp=math.floor(elapsed*10)
+    if stamp~=state.stamp then
+        timer.Text=string.format("%.1f s",elapsed)
+        state.stamp=stamp
+    end
     if MOTION then pulse.Position=px(elapsed%1.3/1.3*602-150,0) end
     if not state.slow and now-state.changed>=Config.slowAfter then
         state.slow=true
@@ -481,6 +902,7 @@ end
 local function finish(ok,message,seconds)
     if state.closed or state.finished then return end
     state.finished=true
+    state.failed=not ok
     detachCallback()
     status.Text=message
     timer.Text=string.format("%.2f s",seconds or clock()-state.started)
@@ -619,20396 +1041,10017 @@ else
 end
 end
 
--- Precomputed logo and ten lowercase character masks. Each span is
--- {x, y, width, height} in the 1440 by 810 artboard.
-local masks={
-    {
-        {51,0,190,1},
-        {52,1,195,1},
-        {53,2,197,1},
-        {54,3,199,1},
-        {55,4,200,1},
-        {56,5,201,1},
-        {57,6,202,1},
-        {58,7,203,1},
-        {60,8,202,1},
-        {61,9,203,1},
-        {62,10,203,1},
-        {63,11,203,1},
-        {64,12,203,1},
-        {65,13,203,1},
-        {66,14,203,1},
-        {67,15,202,1},
-        {68,16,202,1},
-        {69,17,202,1},
-        {70,18,201,1},
-        {71,19,201,1},
-        {72,20,200,1},
-        {73,21,200,1},
-        {74,22,199,1},
-        {75,23,198,1},
-        {76,24,198,1},
-        {77,25,197,1},
-        {78,26,196,1},
-        {80,27,194,1},
-        {81,28,193,1},
-        {82,29,193,1},
-        {83,30,192,1},
-        {84,31,191,1},
-        {85,32,190,1},
-        {86,33,189,1},
-        {87,34,188,1},
-        {212,35,62,1},
-        {215,36,59,1},
-        {216,37,58,1},
-        {217,38,57,1},
-        {218,39,56,2},
-        {219,41,54,3},
-        {219,44,53,2},
-        {219,46,52,1},
-        {218,47,53,1},
-        {218,48,52,1},
-        {217,49,53,1},
-        {216,50,53,1},
-        {215,51,53,1},
-        {213,52,54,1},
-        {192,53,75,1},
-        {190,54,76,1},
-        {189,55,76,1},
-        {187,56,77,1},
-        {186,57,77,1},
-        {184,58,78,1},
-        {183,59,78,1},
-        {181,60,79,1},
-        {179,61,79,1},
-        {178,62,79,1},
-        {176,63,79,1},
-        {175,64,79,1},
-        {173,65,79,1},
-        {172,66,78,1},
-        {170,67,78,1},
-        {168,68,77,1},
-        {167,69,75,1},
-        {165,70,75,1},
-        {164,71,81,1},
-        {162,72,86,1},
-        {160,73,91,1},
-        {159,74,94,1},
-        {157,75,98,1},
-        {156,76,101,1},
-        {154,77,104,1},
-        {153,78,107,1},
-        {151,79,110,1},
-        {149,80,113,1},
-        {148,81,115,1},
-        {146,82,118,1},
-        {145,83,120,1},
-        {143,84,123,1},
-        {142,85,124,1},
-        {140,86,127,1},
-        {138,87,130,1},
-        {137,88,131,1},
-        {135,89,134,1},
-        {134,90,135,1},
-        {132,91,137,1},
-        {210,92,60,1},
-        {213,93,57,1},
-        {214,94,56,1},
-        {215,95,55,1},
-        {216,96,55,1},
-        {217,97,54,2},
-        {218,99,53,6},
-        {217,105,54,2},
-        {216,107,54,1},
-        {215,108,55,1},
-        {214,109,56,1},
-        {212,110,58,1},
-        {210,111,60,1},
-        {207,112,62,1},
-        {91,113,178,1},
-        {89,114,180,1},
-        {87,115,181,1},
-        {85,116,183,1},
-        {84,117,184,1},
-        {82,118,185,1},
-        {80,119,187,1},
-        {79,120,187,1},
-        {77,121,188,1},
-        {75,122,190,1},
-        {74,123,190,1},
-        {72,124,192,1},
-        {70,125,193,1},
-        {69,126,193,1},
-        {67,127,194,1},
-        {65,128,195,1},
-        {64,129,196,1},
-        {62,130,197,1},
-        {60,131,198,1},
-        {59,132,197,1},
-        {57,133,198,1},
-        {55,134,199,1},
-        {54,135,199,1},
-        {52,136,199,1},
-        {50,137,200,1},
-        {49,138,199,1},
-        {47,139,200,1},
-        {45,140,200,1},
-        {43,141,200,1},
-        {42,142,199,1},
-        {40,143,199,1},
-        {38,144,198,1},
-        {37,145,196,1},
-        {35,146,195,1},
-        {33,147,193,1},
-        {32,148,189,1},
-        {30,149,185,1},
-    },
-    {
-        {87,53,71,1},
-        {85,54,71,1},
-        {83,55,72,1},
-        {82,56,71,1},
-        {81,57,70,1},
-        {80,58,70,1},
-        {79,59,69,1},
-        {79,60,68,1},
-        {78,61,67,1},
-        {77,62,66,1},
-        {76,63,66,1},
-        {75,64,65,1},
-        {74,65,64,1},
-        {73,66,64,1},
-        {72,67,63,1},
-        {71,68,62,1},
-        {70,69,62,1},
-        {69,70,61,1},
-        {68,71,61,1},
-        {67,72,60,1},
-        {66,73,59,1},
-        {65,74,59,1},
-        {64,75,58,1},
-        {63,76,57,1},
-        {62,77,57,1},
-        {61,78,56,1},
-        {60,79,55,1},
-        {59,80,54,1},
-        {58,81,54,1},
-        {57,82,53,1},
-        {56,83,52,1},
-        {55,84,51,1},
-        {54,85,50,1},
-        {53,86,49,1},
-        {52,87,49,1},
-        {51,88,48,1},
-        {50,89,47,1},
-        {49,90,46,1},
-        {48,91,45,1},
-        {47,92,44,1},
-        {46,93,44,1},
-        {45,94,43,1},
-        {44,95,42,1},
-        {43,96,41,1},
-        {42,97,40,1},
-        {41,98,39,1},
-        {40,99,38,1},
-        {39,100,38,1},
-        {38,101,37,1},
-        {37,102,36,1},
-        {36,103,35,1},
-        {35,104,34,1},
-        {34,105,33,1},
-        {33,106,33,1},
-        {32,107,32,1},
-        {31,108,31,1},
-        {30,109,30,1},
-        {29,110,29,1},
-        {28,111,28,1},
-        {27,112,28,1},
-        {26,113,27,1},
-        {25,114,26,1},
-        {24,115,25,1},
-        {23,116,24,1},
-        {22,117,23,1},
-        {21,118,23,1},
-        {20,119,22,1},
-        {20,120,20,1},
-        {19,121,19,1},
-        {18,122,18,1},
-        {17,123,17,1},
-        {16,124,16,1},
-        {15,125,16,1},
-        {14,126,15,1},
-        {13,127,14,1},
-        {12,128,13,1},
-        {11,129,12,1},
-        {10,130,11,1},
-        {9,131,11,1},
-        {8,132,10,1},
-        {7,133,9,1},
-        {6,134,8,1},
-        {5,135,7,1},
-        {4,136,6,1},
-        {3,137,6,1},
-        {2,138,5,1},
-        {1,139,4,1},
-        {1,140,2,1},
-        {0,141,1,1},
-    },
-    {
-        {29,0,39,5},
-        {28,5,39,5},
-        {27,10,39,5},
-        {26,15,39,5},
-        {25,20,39,5},
-        {24,25,39,4},
-        {23,29,39,5},
-        {87,31,16,1},
-        {82,32,27,1},
-        {78,33,34,1},
-        {22,34,39,5},
-        {75,34,40,1},
-        {72,35,45,1},
-        {70,36,49,1},
-        {68,37,53,1},
-        {66,38,56,1},
-        {21,39,39,4},
-        {65,39,59,1},
-        {63,40,62,1},
-        {62,41,64,1},
-        {60,42,67,1},
-        {21,43,107,1},
-        {20,44,109,1},
-        {20,45,110,1},
-        {20,46,111,2},
-        {20,48,112,1},
-        {19,49,114,2},
-        {19,51,115,2},
-        {19,53,116,1},
-        {18,54,117,1},
-        {18,55,118,3},
-        {17,58,120,3},
-        {17,61,121,2},
-        {16,63,63,1},
-        {79,63,59,1},
-        {16,64,56,1},
-        {86,64,52,1},
-        {16,65,53,1},
-        {89,65,49,1},
-        {16,66,50,1},
-        {90,66,48,1},
-        {16,67,48,1},
-        {92,67,47,1},
-        {15,68,48,1},
-        {93,68,46,1},
-        {15,69,46,1},
-        {94,69,45,1},
-        {15,70,45,1},
-        {95,70,44,1},
-        {15,71,44,1},
-        {96,71,43,2},
-        {15,72,43,1},
-        {14,73,43,1},
-        {97,73,42,2},
-        {14,74,42,1},
-        {14,75,41,2},
-        {98,75,41,4},
-        {14,77,40,1},
-        {13,78,40,2},
-        {99,79,40,2},
-        {13,80,39,2},
-        {99,81,39,6},
-        {13,82,38,1},
-        {12,83,39,1},
-        {12,84,38,3},
-        {11,87,39,1},
-        {98,87,39,5},
-        {11,88,38,4},
-        {10,92,39,5},
-        {97,92,39,3},
-        {96,95,39,2},
-        {9,97,40,4},
-        {95,97,40,1},
-        {95,98,39,1},
-        {94,99,40,1},
-        {93,100,41,1},
-        {9,101,41,1},
-        {93,101,40,1},
-        {8,102,42,2},
-        {92,102,41,1},
-        {91,103,42,1},
-        {8,104,43,2},
-        {90,104,42,1},
-        {89,105,43,1},
-        {8,106,44,1},
-        {88,106,43,1},
-        {7,107,46,1},
-        {87,107,44,1},
-        {7,108,47,1},
-        {85,108,45,1},
-        {7,109,48,1},
-        {84,109,46,1},
-        {7,110,50,1},
-        {82,110,47,1},
-        {7,111,51,1},
-        {80,111,49,1},
-        {6,112,55,1},
-        {77,112,51,1},
-        {6,113,59,1},
-        {72,113,55,1},
-        {6,114,121,1},
-        {6,115,120,1},
-        {5,116,120,2},
-        {5,118,119,1},
-        {5,119,118,2},
-        {4,121,118,1},
-        {4,122,117,1},
-        {4,123,116,1},
-        {4,124,115,1},
-        {4,125,114,1},
-        {3,126,114,1},
-        {3,127,113,1},
-        {3,128,112,1},
-        {3,129,111,1},
-        {3,130,110,1},
-        {2,131,36,5},
-        {39,131,73,1},
-        {40,132,71,1},
-        {40,133,69,1},
-        {41,134,67,1},
-        {42,135,64,1},
-        {1,136,36,5},
-        {43,136,62,1},
-        {45,137,58,1},
-        {46,138,55,1},
-        {47,139,52,1},
-        {49,140,48,1},
-        {0,141,36,2},
-        {51,141,44,1},
-        {53,142,39,1},
-        {56,143,33,1},
-        {59,144,27,1},
-        {64,145,16,1},
-    },
-    {
-        {76,31,19,1},
-        {70,32,32,1},
-        {66,33,41,1},
-        {62,34,48,1},
-        {59,35,53,1},
-        {57,36,58,1},
-        {54,37,63,1},
-        {52,38,66,1},
-        {50,39,70,1},
-        {48,40,73,1},
-        {46,41,76,1},
-        {45,42,79,1},
-        {43,43,82,1},
-        {42,44,83,1},
-        {40,45,86,1},
-        {39,46,88,1},
-        {37,47,91,1},
-        {36,48,92,1},
-        {35,49,94,1},
-        {34,50,96,1},
-        {33,51,97,1},
-        {32,52,98,1},
-        {31,53,100,1},
-        {30,54,101,1},
-        {29,55,103,1},
-        {28,56,104,1},
-        {27,57,105,1},
-        {26,58,106,1},
-        {25,59,49,1},
-        {85,59,48,1},
-        {24,60,46,1},
-        {89,60,44,1},
-        {24,61,43,1},
-        {91,61,42,1},
-        {23,62,42,1},
-        {92,62,41,1},
-        {22,63,41,1},
-        {93,63,40,1},
-        {22,64,40,1},
-        {94,64,39,1},
-        {21,65,40,1},
-        {95,65,39,1},
-        {20,66,40,1},
-        {96,66,38,2},
-        {20,67,39,1},
-        {19,68,39,1},
-        {97,68,37,4},
-        {18,69,39,1},
-        {18,70,38,1},
-        {17,71,38,2},
-        {98,72,36,4},
-        {16,73,38,2},
-        {16,75,37,1},
-        {15,76,118,2},
-        {14,78,119,3},
-        {13,81,120,3},
-        {12,84,120,4},
-        {11,88,121,1},
-        {11,89,120,4},
-        {10,93,120,4},
-        {10,97,39,1},
-        {10,98,38,2},
-        {10,100,39,6},
-        {101,105,1,1},
-        {10,106,40,2},
-        {100,106,3,1},
-        {99,107,5,1},
-        {10,108,41,2},
-        {97,108,8,1},
-        {96,109,10,1},
-        {10,110,42,1},
-        {94,110,13,1},
-        {11,111,42,1},
-        {92,111,16,1},
-        {11,112,43,1},
-        {90,112,19,1},
-        {11,113,45,1},
-        {88,113,21,1},
-        {11,114,47,1},
-        {86,114,24,1},
-        {12,115,48,1},
-        {83,115,28,1},
-        {12,116,52,1},
-        {78,116,34,1},
-        {12,117,101,1},
-        {13,118,101,1},
-        {13,119,102,1},
-        {13,120,103,1},
-        {14,121,103,2},
-        {15,123,103,1},
-        {15,124,104,1},
-        {16,125,103,1},
-        {17,126,101,1},
-        {17,127,100,1},
-        {18,128,98,1},
-        {19,129,95,1},
-        {20,130,93,1},
-        {21,131,91,1},
-        {22,132,88,1},
-        {23,133,86,1},
-        {24,134,83,1},
-        {25,135,81,1},
-        {27,136,77,1},
-        {28,137,74,1},
-        {30,138,70,1},
-        {32,139,65,1},
-        {34,140,61,1},
-        {36,141,56,1},
-        {39,142,50,1},
-        {42,143,43,1},
-        {46,144,34,1},
-        {53,145,20,1},
-    },
-    {
-        {45,5,39,5},
-        {44,10,39,5},
-        {43,15,39,5},
-        {42,20,39,5},
-        {41,25,39,4},
-        {40,29,39,5},
-        {22,34,87,5},
-        {21,39,87,5},
-        {20,44,87,5},
-        {19,49,87,5},
-        {18,54,87,4},
-        {17,58,87,5},
-        {16,63,87,1},
-        {33,64,39,4},
-        {32,68,39,5},
-        {31,73,39,5},
-        {30,78,39,5},
-        {29,83,39,4},
-        {28,87,39,5},
-        {27,92,39,5},
-        {26,97,39,5},
-        {25,102,40,5},
-        {24,107,42,2},
-        {24,109,43,1},
-        {91,109,2,1},
-        {24,110,44,1},
-        {87,110,6,1},
-        {24,111,46,1},
-        {83,111,10,1},
-        {24,112,68,2},
-        {23,114,69,2},
-        {23,116,68,5},
-        {23,121,67,2},
-        {24,123,66,3},
-        {24,126,65,2},
-        {25,128,64,3},
-        {26,131,62,2},
-        {27,133,61,1},
-        {28,134,60,2},
-        {29,136,58,1},
-        {30,137,57,1},
-        {31,138,56,1},
-        {32,139,55,1},
-        {34,140,51,1},
-        {35,141,48,1},
-        {37,142,43,1},
-        {40,143,37,1},
-        {43,144,30,1},
-        {49,145,17,1},
-    },
-    {
-        {45,5,39,5},
-        {44,10,39,5},
-        {43,15,39,5},
-        {42,20,39,5},
-        {41,25,39,4},
-        {40,29,39,5},
-        {22,34,87,5},
-        {21,39,87,5},
-        {20,44,87,5},
-        {19,49,87,5},
-        {18,54,87,4},
-        {17,58,87,5},
-        {16,63,87,1},
-        {33,64,39,4},
-        {32,68,39,5},
-        {31,73,39,5},
-        {30,78,39,5},
-        {29,83,39,4},
-        {28,87,39,5},
-        {27,92,39,5},
-        {26,97,39,5},
-        {25,102,40,5},
-        {24,107,42,2},
-        {24,109,43,1},
-        {91,109,2,1},
-        {24,110,44,1},
-        {87,110,6,1},
-        {24,111,46,1},
-        {83,111,10,1},
-        {24,112,68,2},
-        {23,114,69,2},
-        {23,116,68,5},
-        {23,121,67,2},
-        {24,123,66,3},
-        {24,126,65,2},
-        {25,128,64,3},
-        {26,131,62,2},
-        {27,133,61,1},
-        {28,134,60,2},
-        {29,136,58,1},
-        {30,137,57,1},
-        {31,138,56,1},
-        {32,139,55,1},
-        {34,140,51,1},
-        {35,141,48,1},
-        {37,142,43,1},
-        {40,143,37,1},
-        {43,144,30,1},
-        {49,145,17,1},
-    },
-    {
-        {76,31,19,1},
-        {70,32,32,1},
-        {66,33,41,1},
-        {62,34,48,1},
-        {59,35,53,1},
-        {57,36,58,1},
-        {54,37,63,1},
-        {52,38,66,1},
-        {50,39,70,1},
-        {48,40,73,1},
-        {46,41,76,1},
-        {45,42,79,1},
-        {43,43,82,1},
-        {42,44,83,1},
-        {40,45,86,1},
-        {39,46,88,1},
-        {37,47,91,1},
-        {36,48,92,1},
-        {35,49,94,1},
-        {34,50,96,1},
-        {33,51,97,1},
-        {32,52,98,1},
-        {31,53,100,1},
-        {30,54,101,1},
-        {29,55,103,1},
-        {28,56,104,1},
-        {27,57,105,1},
-        {26,58,106,1},
-        {25,59,49,1},
-        {85,59,48,1},
-        {24,60,46,1},
-        {89,60,44,1},
-        {24,61,43,1},
-        {91,61,42,1},
-        {23,62,42,1},
-        {92,62,41,1},
-        {22,63,41,1},
-        {93,63,40,1},
-        {22,64,40,1},
-        {94,64,39,1},
-        {21,65,40,1},
-        {95,65,39,1},
-        {20,66,40,1},
-        {96,66,38,2},
-        {20,67,39,1},
-        {19,68,39,1},
-        {97,68,37,4},
-        {18,69,39,1},
-        {18,70,38,1},
-        {17,71,38,2},
-        {98,72,36,4},
-        {16,73,38,2},
-        {16,75,37,1},
-        {15,76,118,2},
-        {14,78,119,3},
-        {13,81,120,3},
-        {12,84,120,4},
-        {11,88,121,1},
-        {11,89,120,4},
-        {10,93,120,4},
-        {10,97,39,1},
-        {10,98,38,2},
-        {10,100,39,6},
-        {101,105,1,1},
-        {10,106,40,2},
-        {100,106,3,1},
-        {99,107,5,1},
-        {10,108,41,2},
-        {97,108,8,1},
-        {96,109,10,1},
-        {10,110,42,1},
-        {94,110,13,1},
-        {11,111,42,1},
-        {92,111,16,1},
-        {11,112,43,1},
-        {90,112,19,1},
-        {11,113,45,1},
-        {88,113,21,1},
-        {11,114,47,1},
-        {86,114,24,1},
-        {12,115,48,1},
-        {83,115,28,1},
-        {12,116,52,1},
-        {78,116,34,1},
-        {12,117,101,1},
-        {13,118,101,1},
-        {13,119,102,1},
-        {13,120,103,1},
-        {14,121,103,2},
-        {15,123,103,1},
-        {15,124,104,1},
-        {16,125,103,1},
-        {17,126,101,1},
-        {17,127,100,1},
-        {18,128,98,1},
-        {19,129,95,1},
-        {20,130,93,1},
-        {21,131,91,1},
-        {22,132,88,1},
-        {23,133,86,1},
-        {24,134,83,1},
-        {25,135,81,1},
-        {27,136,77,1},
-        {28,137,74,1},
-        {30,138,70,1},
-        {32,139,65,1},
-        {34,140,61,1},
-        {36,141,56,1},
-        {39,142,50,1},
-        {42,143,43,1},
-        {46,144,34,1},
-        {53,145,20,1},
-    },
-    {
-        {87,32,17,1},
-        {83,33,21,1},
-        {22,34,38,5},
-        {80,34,23,1},
-        {77,35,26,1},
-        {75,36,28,1},
-        {73,37,30,1},
-        {71,38,32,1},
-        {21,39,38,5},
-        {69,39,33,1},
-        {68,40,34,1},
-        {67,41,35,1},
-        {65,42,37,1},
-        {64,43,38,1},
-        {20,44,38,5},
-        {63,44,38,1},
-        {62,45,39,1},
-        {61,46,40,1},
-        {60,47,41,1},
-        {59,48,42,1},
-        {19,49,38,2},
-        {58,49,42,1},
-        {57,50,43,1},
-        {19,51,81,3},
-        {18,54,81,4},
-        {17,58,81,5},
-        {16,63,81,5},
-        {15,68,81,2},
-        {15,70,64,1},
-        {15,71,59,1},
-        {15,72,55,1},
-        {14,73,54,1},
-        {14,74,52,1},
-        {14,75,50,1},
-        {14,76,48,1},
-        {14,77,47,1},
-        {13,78,47,1},
-        {13,79,45,1},
-        {13,80,44,1},
-        {13,81,43,2},
-        {12,83,43,1},
-        {12,84,42,1},
-        {12,85,41,2},
-        {11,87,41,2},
-        {11,89,40,2},
-        {11,91,39,1},
-        {10,92,40,2},
-        {10,94,39,3},
-        {9,97,39,5},
-        {8,102,39,5},
-        {7,107,39,5},
-        {6,112,39,4},
-        {5,116,39,5},
-        {4,121,39,5},
-        {3,126,39,5},
-        {2,131,39,5},
-        {1,136,39,5},
-        {0,141,39,2},
-    },
-    {
-        {26,102,7,1},
-        {22,103,15,1},
-        {19,104,20,1},
-        {17,105,24,1},
-        {16,106,26,1},
-        {14,107,29,1},
-        {13,108,31,1},
-        {12,109,33,1},
-        {11,110,35,1},
-        {10,111,36,1},
-        {9,112,37,1},
-        {8,113,39,2},
-        {7,115,40,2},
-        {6,117,41,2},
-        {5,119,42,3},
-        {4,122,43,4},
-        {4,126,42,1},
-        {3,127,43,2},
-        {3,129,42,2},
-        {3,131,41,1},
-        {4,132,40,1},
-        {4,133,39,1},
-        {4,134,38,2},
-        {5,136,36,1},
-        {5,137,35,1},
-        {6,138,33,1},
-        {7,139,31,1},
-        {7,140,30,1},
-        {8,141,27,1},
-        {10,142,23,1},
-        {11,143,20,1},
-        {14,144,15,1},
-        {18,145,6,1},
-    },
-    {
-        {23,34,46,2},
-        {109,34,44,1},
-        {108,35,44,1},
-        {24,36,46,1},
-        {107,36,44,1},
-        {25,37,45,1},
-        {106,37,44,1},
-        {25,38,46,1},
-        {105,38,44,1},
-        {26,39,45,1},
-        {104,39,44,1},
-        {26,40,46,1},
-        {104,40,43,1},
-        {27,41,45,1},
-        {103,41,43,1},
-        {28,42,45,2},
-        {102,42,43,1},
-        {101,43,43,1},
-        {29,44,45,2},
-        {100,44,43,1},
-        {99,45,43,1},
-        {30,46,45,2},
-        {98,46,43,1},
-        {97,47,43,1},
-        {31,48,45,1},
-        {96,48,43,1},
-        {32,49,44,1},
-        {95,49,43,1},
-        {32,50,45,1},
-        {94,50,43,1},
-        {33,51,44,2},
-        {93,51,43,1},
-        {92,52,43,1},
-        {34,53,44,1},
-        {91,53,43,1},
-        {35,54,43,1},
-        {90,54,43,1},
-        {35,55,44,1},
-        {90,55,42,1},
-        {36,56,43,1},
-        {89,56,42,1},
-        {36,57,44,1},
-        {88,57,42,1},
-        {37,58,43,1},
-        {87,58,42,1},
-        {37,59,44,1},
-        {86,59,42,1},
-        {38,60,43,1},
-        {85,60,42,1},
-        {39,61,43,2},
-        {84,61,42,1},
-        {83,62,42,1},
-        {40,63,84,1},
-        {40,64,83,1},
-        {41,65,81,1},
-        {42,66,79,1},
-        {42,67,78,1},
-        {43,68,76,1},
-        {43,69,75,1},
-        {44,70,73,1},
-        {45,71,71,1},
-        {45,72,70,1},
-        {46,73,68,1},
-        {46,74,67,1},
-        {47,75,65,1},
-        {47,76,64,1},
-        {48,77,62,1},
-        {49,78,60,1},
-        {49,79,59,1},
-        {50,80,57,1},
-        {50,81,56,1},
-        {51,82,54,1},
-        {52,83,52,1},
-        {52,84,51,1},
-        {53,85,49,1},
-        {53,86,48,2},
-        {52,88,49,1},
-        {51,89,51,1},
-        {50,90,53,1},
-        {49,91,54,1},
-        {48,92,56,1},
-        {47,93,57,1},
-        {46,94,59,1},
-        {45,95,60,1},
-        {45,96,61,1},
-        {44,97,62,1},
-        {43,98,64,1},
-        {42,99,66,1},
-        {41,100,67,1},
-        {40,101,69,1},
-        {39,102,70,1},
-        {38,103,72,1},
-        {37,104,73,1},
-        {36,105,75,1},
-        {35,106,77,1},
-        {34,107,78,1},
-        {33,108,80,1},
-        {32,109,81,1},
-        {31,110,83,1},
-        {30,111,84,1},
-        {29,112,42,1},
-        {72,112,43,2},
-        {28,113,42,1},
-        {27,114,42,1},
-        {73,114,43,1},
-        {26,115,42,1},
-        {73,115,44,1},
-        {25,116,42,1},
-        {74,116,43,1},
-        {24,117,42,1},
-        {74,117,44,2},
-        {23,118,42,1},
-        {22,119,42,1},
-        {75,119,44,2},
-        {22,120,41,1},
-        {21,121,41,1},
-        {76,121,44,1},
-        {20,122,41,1},
-        {76,122,45,1},
-        {19,123,42,1},
-        {77,123,44,1},
-        {18,124,42,1},
-        {77,124,45,1},
-        {17,125,42,1},
-        {78,125,44,1},
-        {16,126,42,1},
-        {78,126,45,1},
-        {15,127,42,1},
-        {79,127,44,1},
-        {14,128,42,1},
-        {79,128,45,1},
-        {13,129,42,1},
-        {80,129,44,1},
-        {12,130,42,1},
-        {80,130,45,1},
-        {11,131,42,1},
-        {81,131,45,2},
-        {10,132,42,1},
-        {9,133,42,1},
-        {82,133,45,2},
-        {8,134,42,1},
-        {7,135,42,1},
-        {82,135,46,1},
-        {6,136,42,1},
-        {83,136,45,1},
-        {5,137,42,1},
-        {83,137,46,1},
-        {4,138,42,1},
-        {84,138,45,1},
-        {3,139,42,1},
-        {84,139,46,1},
-        {2,140,42,1},
-        {85,140,46,2},
-        {1,141,42,1},
-        {0,142,42,1},
-        {86,142,46,1},
-    },
-    {
-        {23,34,43,4},
-        {115,34,41,2},
-        {114,36,41,1},
-        {113,37,41,2},
-        {24,38,42,1},
-        {24,39,43,3},
-        {112,39,41,1},
-        {112,40,40,1},
-        {111,41,41,1},
-        {25,42,42,3},
-        {110,42,41,2},
-        {109,44,41,1},
-        {25,45,43,2},
-        {109,45,40,1},
-        {108,46,41,1},
-        {26,47,42,3},
-        {107,47,41,1},
-        {107,48,40,1},
-        {106,49,41,1},
-        {26,50,43,1},
-        {106,50,40,1},
-        {27,51,42,4},
-        {105,51,40,2},
-        {104,53,40,1},
-        {103,54,41,1},
-        {27,55,43,1},
-        {103,55,40,1},
-        {28,56,42,4},
-        {102,56,40,2},
-        {101,58,40,1},
-        {100,59,40,2},
-        {29,60,41,1},
-        {29,61,42,3},
-        {99,61,40,1},
-        {99,62,39,1},
-        {98,63,40,1},
-        {30,64,41,2},
-        {97,64,40,2},
-        {30,66,42,3},
-        {96,66,40,1},
-        {96,67,39,1},
-        {95,68,40,1},
-        {31,69,41,3},
-        {94,69,40,1},
-        {94,70,39,1},
-        {93,71,40,1},
-        {31,72,42,1},
-        {93,72,39,1},
-        {32,73,41,4},
-        {92,73,40,1},
-        {91,74,40,1},
-        {91,75,39,1},
-        {90,76,40,1},
-        {32,77,42,1},
-        {90,77,39,1},
-        {33,78,41,4},
-        {89,78,39,1},
-        {88,79,40,1},
-        {88,80,39,1},
-        {87,81,39,2},
-        {34,82,40,1},
-        {34,83,41,3},
-        {86,83,39,1},
-        {85,84,40,1},
-        {85,85,39,1},
-        {35,86,40,2},
-        {84,86,39,2},
-        {35,88,41,3},
-        {83,88,39,1},
-        {82,89,39,2},
-        {36,91,40,3},
-        {81,91,39,1},
-        {81,92,38,1},
-        {80,93,39,1},
-        {36,94,41,1},
-        {79,94,39,2},
-        {37,95,40,3},
-        {78,96,39,1},
-        {78,97,38,1},
-        {37,98,79,1},
-        {38,99,77,1},
-        {38,100,76,2},
-        {38,102,75,1},
-        {38,103,74,1},
-        {39,104,73,1},
-        {39,105,72,2},
-        {39,107,71,1},
-        {40,108,69,2},
-        {40,110,68,1},
-        {40,111,67,2},
-        {41,113,65,1},
-        {41,114,64,2},
-        {41,116,63,1},
-        {42,117,62,1},
-        {42,118,61,1},
-        {42,119,60,2},
-        {43,121,58,1},
-        {43,122,57,2},
-        {43,124,56,2},
-        {44,126,54,1},
-        {44,127,53,2},
-        {44,129,52,1},
-        {45,130,50,2},
-        {45,132,49,1},
-        {45,133,48,2},
-        {46,135,46,2},
-        {46,137,45,1},
-        {46,138,44,1},
-        {47,139,43,1},
-        {47,140,42,1},
-        {47,141,41,2},
-        {46,143,41,1},
-        {46,144,40,1},
-        {45,145,41,1},
-        {44,146,41,1},
-        {43,147,42,1},
-        {42,148,42,1},
-        {41,149,42,1},
-        {39,150,44,1},
-        {12,151,2,1},
-        {38,151,44,1},
-        {12,152,5,1},
-        {35,152,46,1},
-        {11,153,10,1},
-        {32,153,49,1},
-        {11,154,69,1},
-        {10,155,70,1},
-        {10,156,69,1},
-        {9,157,69,2},
-        {8,159,69,1},
-        {8,160,68,1},
-        {8,161,67,1},
-        {7,162,68,1},
-        {7,163,67,1},
-        {6,164,67,1},
-        {6,165,66,1},
-        {5,166,66,1},
-        {5,167,65,1},
-        {4,168,65,1},
-        {4,169,64,1},
-        {3,170,64,1},
-        {3,171,63,1},
-        {3,172,62,1},
-        {2,173,62,1},
-        {2,174,61,1},
-        {1,175,60,1},
-        {1,176,59,1},
-        {0,177,58,1},
-        {0,178,57,1},
-        {-1,179,56,1},
-        {-1,180,54,1},
-        {-2,181,53,1},
-        {-2,182,51,1},
-        {0,183,46,1},
-        {6,184,37,1},
-        {12,185,27,1},
-        {17,186,16,1},
-    },
-    {
-        {26,34,108,5},
-        {25,39,108,5},
-        {24,44,108,5},
-        {23,49,108,5},
-        {22,54,108,4},
-        {21,58,108,2},
-        {21,60,107,1},
-        {21,61,105,1},
-        {21,62,104,1},
-        {20,63,104,1},
-        {20,64,103,1},
-        {71,65,50,1},
-        {69,66,51,1},
-        {68,67,51,1},
-        {67,68,51,1},
-        {66,69,50,1},
-        {64,70,51,1},
-        {63,71,51,1},
-        {62,72,51,1},
-        {61,73,50,1},
-        {59,74,51,1},
-        {58,75,51,1},
-        {57,76,51,1},
-        {56,77,50,1},
-        {54,78,51,1},
-        {53,79,51,1},
-        {52,80,51,1},
-        {51,81,50,1},
-        {49,82,51,1},
-        {48,83,51,1},
-        {47,84,51,1},
-        {46,85,50,1},
-        {44,86,51,1},
-        {43,87,51,1},
-        {42,88,51,1},
-        {41,89,50,1},
-        {39,90,51,1},
-        {38,91,51,1},
-        {37,92,51,1},
-        {36,93,50,1},
-        {34,94,51,1},
-        {33,95,51,1},
-        {32,96,51,1},
-        {31,97,50,1},
-        {29,98,51,1},
-        {28,99,51,1},
-        {27,100,51,1},
-        {26,101,50,1},
-        {24,102,51,1},
-        {23,103,51,1},
-        {22,104,51,1},
-        {21,105,51,1},
-        {19,106,51,1},
-        {18,107,51,1},
-        {17,108,51,1},
-        {16,109,51,1},
-        {15,110,50,1},
-        {13,111,51,1},
-        {12,112,107,1},
-        {11,113,108,1},
-        {10,114,109,1},
-        {8,115,111,1},
-        {7,116,111,1},
-        {6,117,112,1},
-        {5,118,113,3},
-        {4,121,113,5},
-        {3,126,113,5},
-        {2,131,113,5},
-        {1,136,113,5},
-        {0,141,113,2},
-    },
-}
--- 150 frames at 30 fps. 128 trails per frame, fixed-point packed coordinates.
-local function clipData()
-    return {
-        2460188272295808,
-        2623977252781952,
-        3281637274877824,
-        4265279274942336,
-        4792237268205440,
-        5601438903107456,
-        4245877431271296,
-        5033921251966848,
-        5513281075478400,
-        4897819107065728,
-        3024256796262272,
-        3255957665415040,
-        4907461442862976,
-        5510137159417728,
-        4127916422922112,
-        5262824755232640,
-        3199852104974208,
-        2699936702201728,
-        4445633675853696,
-        5079190073048960,
-        4117959346552704,
-        2177564660268928,
-        2419356823519104,
-        3589092374544256,
-        2764657967038336,
-        2844977747787648,
-        5277195313151872,
-        3371405581025152,
-        5116653596376960,
-        4129034590814080,
-        5577203610615680,
-        5163958903046016,
-        5615720743108480,
-        5435435732762496,
-        3605660881977216,
-        5329887314116480,
-        4056803978313600,
-        4958304460406656,
-        2809772035080064,
-        4340083646594944,
-        3784785445846912,
-        4029252299980672,
-        2538257355964288,
-        3406971399896960,
-        4431316805025664,
-        2953929928015744,
-        3504482592554880,
-        1983005728767872,
-        4922030106148736,
-        2120415154339712,
-        4933820462464896,
-        4032262132531072,
-        4632569308839808,
-        2854998846013312,
-        2564522960027520,
-        6202868542275456,
-        2494100394540928,
-        5212198365101952,
-        3149336578686848,
-        4934970171522944,
-        2729482453319552,
-        3025329061691264,
-        3564891844444032,
-        2710803103678336,
-        4754670397226880,
-        3415735817535360,
-        4121275866611584,
-        5065839972515712,
-        4831626950147968,
-        1764056080646016,
-        6086246355763072,
-        2157821366697856,
-        5789485590445952,
-        5008821731524480,
-        3010742950100864,
-        5404622295203712,
-        2150032309288832,
-        4833843421708160,
-        5015440007692160,
-        5768530176573312,
-        4986954710843264,
-        2257706199875456,
-        4268621296369536,
-        5844295412940672,
-        2774610077351808,
-        3159543165812608,
-        2864747079597952,
-        2323663744204672,
-        4331592630468480,
-        5261810740297600,
-        2652623342468992,
-        5497098980884352,
-        2339061067743104,
-        2690903580671872,
-        2928425338470272,
-        4826067383418752,
-        3429698621996928,
-        2592985171427200,
-        5556205515505536,
-        3167168477593472,
-        3269183077678976,
-        2056662807281536,
-        4825240065343360,
-        5338753200357248,
-        3806770712346496,
-        5302303155093376,
-        1860774449184640,
-        5872966601342848,
-        1745408272170880,
-        2677711454404480,
-        2858200744132480,
-        6024692226654080,
-        3394527671680896,
-        1871785671589760,
-        1820083660586880,
-        1912438208135040,
-        2671323764293504,
-        2559160827576192,
-        3056990755291008,
-        5510049917894528,
-        3017386996072320,
-        5646504518549376,
-        4156755651919744,
-        4287656054554496,
-        4458860698730368,
-        2504016131850112,
-        3371801120669568,
-        3899227802238848,
-        2460188272295815,
-        2623977252781957,
-        3281637274877831,
-        4265279274942339,
-        4792237268205443,
-        5601438903107464,
-        4234853808110981,
-        4955864552685701,
-        5508883568246149,
-        4840639694517635,
-        3024256796262279,
-        3327456209888903,
-        4907461442862981,
-        5510137159417735,
-        4127916422922115,
-        5262824755232647,
-        3199852104974211,
-        2699936702201730,
-        4445633675853704,
-        5079190073048966,
-        4117959346552706,
-        2177564660268932,
-        2419356823519106,
-        3630896430672772,
-        2764657967038342,
-        2844977747787650,
-        5277195313151877,
-        3371405581025155,
-        5116653596376965,
-        4129034590814085,
-        5577203610615683,
-        5163958903046022,
-        5615720743108487,
-        5435435732762500,
-        3605660881977223,
-        5329887314116485,
-        4056803978313606,
-        4958304460406663,
-        2809772035080066,
-        4340083646594950,
-        3804588096973956,
-        4029252299980677,
-        2538257355964291,
-        3406971399896964,
-        4431316805025671,
-        3047372768195588,
-        3504482592554883,
-        1983005728767876,
-        4922030106148741,
-        2120415154339716,
-        4816197764884104,
-        4032262132531076,
-        4632569308839815,
-        2881382309867782,
-        2564522960027524,
-        6202868542275461,
-        2494100394540930,
-        5212198365101958,
-        3149336578686852,
-        4934970171522946,
-        2933989673990406,
-        3025329061691267,
-        3564891844444036,
-        2850438444806916,
-        4754670397226882,
-        3483885334077571,
-        4121275866611590,
-        5065839972515717,
-        4831626950147975,
-        1764056080646020,
-        6086246355763075,
-        2157821366697860,
-        5789485590445955,
-        5008821731524486,
-        3010742950100867,
-        5404622295203717,
-        2150032309288840,
-        4833843421708163,
-        5015440007692165,
-        5768530176573316,
-        4986954710843268,
-        2257706199875465,
-        4268621296369542,
-        5844295412940674,
-        2774610077351813,
-        3159543165812613,
-        2864747079597955,
-        2323663744204676,
-        4320582658718469,
-        5261810740297607,
-        2652623342468994,
-        5497098980884356,
-        2389640768723334,
-        2718393261566082,
-        2928425338470278,
-        4826067383418758,
-        3429698621996930,
-        2592985171427203,
-        5556205515505538,
-        3167168477593475,
-        3269183077678982,
-        2056662807281539,
-        4825240065343368,
-        5338753200357253,
-        3806770712346500,
-        5302303155093380,
-        2244518488381316,
-        5872966601342854,
-        1745408272170884,
-        2677711454404486,
-        2858200744132486,
-        6024692226654084,
-        3394527671680902,
-        1871785671589763,
-        1820083660586884,
-        1912438208135045,
-        2671323764293509,
-        2559160827576195,
-        3056990755291015,
-        5510049917894530,
-        3017386996072325,
-        5646504518549381,
-        4156755651919746,
-        4287656054554500,
-        4458860698730372,
-        2504016131850116,
-        3371801120669574,
-        3899227802238851,
-        2460188272295833,
-        2623977252781968,
-        3281637274877849,
-        4265279274942346,
-        4719659204888969,
-        5601438903107484,
-        4222732739837329,
-        4771166789025937,
-        5302199909596561,
-        4664702590662027,
-        3024256796262296,
-        3393454690231959,
-        4907461442862993,
-        5510137159417751,
-        4127916422922123,
-        5262824755232664,
-        3199852104974219,
-        2699936702201734,
-        4445633675853723,
-        5079190073048979,
-        4117959346552711,
-        2177564660268940,
-        2419356823519109,
-        3682601417665421,
-        2764657967038356,
-        2960420740587526,
-        5277195313151889,
-        3371405581025163,
-        5116653596376978,
-        4129034590814096,
-        5577203610615689,
-        5163958903046037,
-        5615720743108502,
-        5435435732762509,
-        3605660881977239,
-        5149558482281361,
-        4056803978313623,
-        4958304460406680,
-        2809772035080073,
-        4340083646594965,
-        3857395589409934,
-        4029252299980689,
-        2538257355964297,
-        3406971399896972,
-        4431316805025689,
-        3194682535359503,
-        3523177926185353,
-        1983005728767885,
-        4922030106148754,
-        2120415154339727,
-        4709567953217178,
-        4032262132531086,
-        4632569308839831,
-        3033087352025363,
-        2564522960027533,
-        6202868542275471,
-        2494100394540935,
-        5212198365101972,
-        3149336578686860,
-        4858013118218118,
-        3129700599658772,
-        3025329061691276,
-        3564891844444047,
-        3031854394438414,
-        4754670397226887,
-        3568522116767883,
-        4121275866611605,
-        5065839972515730,
-        4787652951258520,
-        1764056080646029,
-        6086246355763081,
-        2252374436536079,
-        5789485590445964,
-        5008821731524501,
-        3010742950100873,
-        5404622295203729,
-        2150032309288858,
-        4772277106754185,
-        5015440007692177,
-        5768530176573325,
-        4986954710843278,
-        2257706199875486,
-        4268621296369555,
-        5844295412940680,
-        2774610077351824,
-        3277166428990480,
-        2864747079597963,
-        2323663744204685,
-        4305166706572051,
-        5261810740297625,
-        2652623342468997,
-        5344253240161935,
-        2677724722698645,
-        2904223546812552,
-        2928425338470294,
-        4826067383418770,
-        3429698621996936,
-        2592985171427209,
-        5556205515505544,
-        3167168477593481,
-        3269183077678997,
-        2056662807281546,
-        4825240065343387,
-        5338753200357265,
-        3806770712346510,
-        5302303155093390,
-        2587579001149326,
-        5872966601342870,
-        1745408272170894,
-        2677711454404500,
-        2858200744132501,
-        6024692226654095,
-        3394527671680918,
-        1871785671589770,
-        1820083660586894,
-        1912438208135056,
-        2671323764293519,
-        2687792870510346,
-        3056990755291031,
-        5510049917894533,
-        3017386996072337,
-        5646504518549394,
-        4156755651919752,
-        4287656054554511,
-        4458860698730382,
-        2504016131850126,
-        3371801120669589,
-        3899227802238858,
-        2460188272295855,
-        2623977252781981,
-        3281637274877872,
-        4265279274942354,
-        4628386734557586,
-        5601438903107509,
-        4213913283100063,
-        4608456908325025,
-        5119702448192927,
-        4509658020066708,
-        3078126717551406,
-        3450653711885993,
-        4907461442863008,
-        5293534383831083,
-        4127916422922132,
-        5262824755232687,
-        3199852104974229,
-        2699936702201740,
-        4445633675853748,
-        5079190073048995,
-        4117959346552718,
-        2177564660268951,
-        2419356823519114,
-        3728805725957018,
-        2764657967038372,
-        3089057033674764,
-        5277195313151904,
-        3371405581025171,
-        5116653596376995,
-        4129034590814109,
-        5577203610615697,
-        5163958903046056,
-        5615720743108519,
-        5435435732762522,
-        3605660881977259,
-        4943939623461791,
-        4056803978313644,
-        4958304460406700,
-        2809772035080081,
-        4340083646594984,
-        3904701958548633,
-        4029252299980705,
-        2538257355964305,
-        3422356265538454,
-        4431316805025712,
-        3324403018937371,
-        3629852094452113,
-        1983005728767897,
-        4922030106148769,
-        2120415154339741,
-        4616129587816111,
-        4032262132531099,
-        4632569308839852,
-        3168302708601122,
-        2564522960027546,
-        6202868542275485,
-        2628246902741901,
-        5212198365101991,
-        3149336578686870,
-        4683210283794315,
-        3303421683104038,
-        3025329061691285,
-        3564891844444060,
-        3192379862741785,
-        4711797389634701,
-        3642166703071382,
-        4123477312894759,
-        5065839972515746,
-        4670022163740078,
-        1764056080646039,
-        6086246355763090,
-        2494254307401499,
-        5789485590445975,
-        5008821731524520,
-        3010742950100880,
-        5404622295203745,
-        2150032309288879,
-        4645846323020433,
-        5015440007692192,
-        5768530176573336,
-        4986954710843292,
-        2257706199875512,
-        4268621296369570,
-        5844295412940688,
-        2937330342617886,
-        3390392508525599,
-        2864747079597974,
-        2323663744204695,
-        4290853048843046,
-        5261810740297647,
-        2652623342469002,
-        5090243692213917,
-        2933921387846055,
-        3069161556093072,
-        2928425338470314,
-        4826067383418785,
-        3429698621996944,
-        2613878183639825,
-        5556205515505551,
-        3167168477593490,
-        3269183077679014,
-        2067657390613012,
-        4697679602534195,
-        5338753200357279,
-        3806770712346523,
-        5302303155093402,
-        2888856460662682,
-        5872966601342891,
-        1745408272170906,
-        2677711454404520,
-        2858200744132520,
-        6024692226654107,
-        3394527671680938,
-        1871785671589778,
-        1820083660586906,
-        1912438208135070,
-        2671323764293532,
-        2876892931608340,
-        3056990755291050,
-        5510049917894538,
-        3017386996072353,
-        5646504518549408,
-        4156755651919760,
-        4235958801688988,
-        4402803914938905,
-        2504016131850138,
-        3371801120669607,
-        3899227802238868,
-        2529452433003715,
-        2623977252781993,
-        3281637274877894,
-        4226819386215833,
-        4549210482559386,
-        5601438903107531,
-        4205096914025899,
-        4465536090095793,
-        4959192797920683,
-        4373306758280605,
-        3251829486961475,
-        3501252577420984,
-        4836006250785968,
-        5047244736034876,
-        4127916422922140,
-        5262824755232709,
-        3199852104974237,
-        2699936702201745,
-        4445633675853771,
-        5079190073049008,
-        4117959346552725,
-        2177564660268960,
-        2419356823519118,
-        3768409743780774,
-        2764657967038385,
-        3202300953813009,
-        5277195313151918,
-        3371405581025179,
-        5062770306729907,
-        4108151004960936,
-        5422170646252569,
-        4991315260096953,
-        5615720743108534,
-        5435435732762534,
-        3605660881977277,
-        4762511068242859,
-        4056803978313665,
-        4958304460406716,
-        2987888821465240,
-        4340083646595002,
-        3946507280673954,
-        4029252299980721,
-        2538257355964312,
-        3477302522057632,
-        4404956523103942,
-        3437633513108517,
-        3725528521986458,
-        2234781101776803,
-        4922030106148782,
-        2120415154339756,
-        4533683789211329,
-        4030064724511015,
-        4632569308839871,
-        3285928832708911,
-        2564522960027559,
-        6202868542275497,
-        2885544219974547,
-        5212198365102009,
-        3149336578686878,
-        4529295959637904,
-        3455152803084598,
-        3111082015245981,
-        3564891844444074,
-        3332015147381539,
-        4634845559106706,
-        3708117661294752,
-        4142197680469813,
-        5022962392354227,
-        4564484071863745,
-        2037840209841441,
-        6086246355763099,
-        2708647789125413,
-        5560774776726946,
-        5008821731524537,
-        3018441551074967,
-        5404622295203761,
-        2150032309288899,
-        4534807184130712,
-        5015440007692207,
-        5768530176573346,
-        4986954710843305,
-        2257706199875536,
-        4268621296369583,
-        5844295412940695,
-        3135233462166314,
-        3491526630222893,
-        2864747079597984,
-        2424824221474975,
-        4277641319054136,
-        5193633534983874,
-        2652623342469006,
-        4867022953789098,
-        3158231008614837,
-        3214307148638359,
-        3032882604873149,
-        4826067383418798,
-        3429698621996952,
-        2816211100056344,
-        5556205515505557,
-        3167168477593498,
-        3269183077679028,
-        2335925711462942,
-        4577816596465480,
-        5338753200357291,
-        3806770712346536,
-        5302303155093412,
-        3151649522522022,
-        5872966601342910,
-        1745408272170916,
-        2677711454404539,
-        2858200744132536,
-        5945527685347366,
-        3407724100668349,
-        1871785671589785,
-        1853070363924775,
-        1912438208135083,
-        2671323764293543,
-        3044004461727518,
-        3056990755291066,
-        5372618532968719,
-        3017386996072368,
-        5646504518549420,
-        4163338802726424,
-        4168862711835048,
-        4345647972588068,
-        2504016131850151,
-        3371801120669621,
-        3899227802238877,
-        2782321802007757,
-        2632772946421296,
-        3331104327772757,
-        4175172836494749,
-        4478831666284960,
-        5601438903107545,
-        4197382607371698,
-        4341304956928188,
-        4818471807598002,
-        4254549159458211,
-        3406842899383120,
-        3545251421054656,
-        4723876362562747,
-        4830641874008135,
-        4127916422922144,
-        5262824755232724,
-        3199852104974241,
-        2728520261090581,
-        4445633675853785,
-        5079190073049015,
-        4117959346552730,
-        2177564660268965,
-        2433650882055441,
-        3803612897176493,
-        2864713425944120,
-        3301252028358677,
-        5277195313151926,
-        3371405581025183,
-        4903319172171711,
-        4052095146498222,
-        5213260911873054,
-        4793379833397701,
-        5615720743108541,
-        5435435732762543,
-        3605660881977287,
-        4603073954063282,
-        4056803978313679,
-        4958304460406725,
-        3153911319425182,
-        4340083646595013,
-        3981712580897959,
-        4000651347652028,
-        2538257355964315,
-        3524555473195942,
-        4376399164835540,
-        3536572906910762,
-        3808008663028128,
-        2490954033323945,
-        4920930460781749,
-        2120415154339765,
-        4463330203117258,
-        4003698116626735,
-        4632569308839884,
-        3389264125014325,
-        2564522960027568,
-        6202868542275503,
-        3113153181326230,
-        5069260158405701,
-        3149336578686883,
-        4395170563866515,
-        3585993336879424,
-        3227617784940193,
-        3652884007051956,
-        3454058515067688,
-        4567787691814038,
-        3764175565660326,
-        4158715712075581,
-        4836060111556031,
-        4473237886842316,
-        2349008465104166,
-        6086246355763105,
-        2896654468833066,
-        5325466547791273,
-        4963738953590980,
-        3169109653411482,
-        5404622295203772,
-        2150032309288909,
-        4436960708903581,
-        4892287103019577,
-        5768530176573350,
-        4986954710843314,
-        2257706199875550,
-        4249951135041078,
-        5844295412940700,
-        3310047882830640,
-        3578369785769014,
-        3023074259694886,
-        2674426846716068,
-        4267730540591941,
-        4966010015071949,
-        2652623342469009,
-        4670192911267507,
-        3355051497429437,
-        3340759567771804,
-        3230801582560712,
-        4826067383418804,
-        3429698621996958,
-        2994352104618779,
-        5556205515505561,
-        3167168477593503,
-        3269183077679035,
-        2573408941040165,
-        4472249110775636,
-        5338753200357297,
-        3806770712346545,
-        5203348619653289,
-        3379257005381550,
-        5609085915756106,
-        1745408272170921,
-        2677711454404553,
-        2858200744132545,
-        5616775277443117,
-        3540787634719690,
-        2071903705044252,
-        2223620788132144,
-        1912438208135090,
-        2707604844237100,
-        3191326528032549,
-        3056990755291075,
-        5109849671850258,
-        3017386996072377,
-        5646504518549426,
-        4169919910282781,
-        4109466257090990,
-        4293987293305385,
-        2504016131850159,
-        3371801120669629,
-        3878356194789283,
-        3004406763672781,
-        2805389489923633,
-        3480604839291480,
-        4131219337874844,
-        4418349797231010,
-        5601438903107546,
-        4190770497355185,
-        4233564485566655,
-        4697539879878065,
-        4151186200475044,
-        3542067250643794,
-        3582650511222462,
-        4624938158238910,
-        4641526668982343,
-        4127916422922144,
-        5262824755232728,
-        3284536715598496,
-        2911015119011094,
-        4445633675853786,
-        5079190073049014,
-        4113583374696348,
-        2400760365379748,
-        2683245210045713,
-        3833315808734127,
-        3073620276215351,
-        3387009500766230,
-        5221114340326711,
-        3371405581025183,
-        4760363188504514,
-        4002634161690797,
-        5028540667399199,
-        4618536802861510,
-        5615720743108540,
-        5435435732762545,
-        3605660881977287,
-        4465628146836403,
-        4051300397775058,
-        4947308141100611,
-        3300143002874015,
-        4340083646595014,
-        4012516748258470,
-        3955549790956991,
-        2556947584700827,
-        3566313953727399,
-        4352236338906838,
-        3621221066257449,
-        3881690429739425,
-        2716342361841577,
-        4787868825308341,
-        2120415154339767,
-        4402869940758217,
-        3979527912655154,
-        4632569308839885,
-        3478308316950836,
-        2564522960027570,
-        6061029444423343,
-        3312173767269271,
-        4850454693022791,
-        3246106401784226,
-        4277536098205589,
-        3698142307744064,
-        3332060376909473,
-        3736476152193718,
-        3558510099886888,
-        4508424795696279,
-        3813638816833703,
-        4173031633942331,
-        4668947219467714,
-        4394084451202508,
-        2622792617757990,
-        6086246355763106,
-        3059373455630121,
-        5118747075945899,
-        4797702952069317,
-        3303281200027289,
-        5404622295203776,
-        2150032309288908,
-        4352307031294622,
-        4730648847329851,
-        5768530176573349,
-        4986954710843317,
-        2257706199875550,
-        4231280109913654,
-        5844295412940701,
-        3462873010987823,
-        3654220241480760,
-        3184699924608295,
-        2895440348913827,
-        4257821775919945,
-        4764777496461005,
-        2652623342469009,
-        4499753564518069,
-        3523283745053115,
-        3449618727643294,
-        3404530450503113,
-        4826067383418804,
-        3482488509782431,
-        3151599973120795,
-        5556205515505562,
-        3200149547957536,
-        3385747746669626,
-        2783405718299175,
-        4379877644322644,
-        5338753200357298,
-        3806770712346547,
-        5003240766173352,
-        3572778286520240,
-        5307822033729099,
-        2128038572654504,
-        2839352615841357,
-        2968145640611008,
-        5325405894473774,
-        3659555013479372,
-        2369881467458843,
-        2552388052392242,
-        2199426556043571,
-        2928588915659052,
-        3317759618895655,
-        3139470691094978,
-        4876765944862994,
-        3017386996072379,
-        5646504518549425,
-        4176502881289759,
-        4057769202837934,
-        4250021182675498,
-        2504016131850161,
-        3371801120669628,
-        3858584722442149,
-        3201204971820235,
-        2958215426532913,
-        3613616204982874,
-        4091660530978203,
-        4365565852010915,
-        5510177322832985,
-        4185260315409840,
-        4142314944446658,
-        4594197991374256,
-        4064317124392357,
-        3660800941278035,
-        3613450116490940,
-        4539191812271296,
-        4477700097964101,
-        4134522779956896,
-        5262824755232730,
-        3392317068106399,
-        3071522330295575,
-        4406071179710682,
-        5079190073049012,
-        4105918234460061,
-        2626154887966883,
-        2904251602504978,
-        3858618124430256,
-        3257238306225717,
-        3460673150967831,
-        5011085686619446,
-        3416506422880414,
-        4636101319083972,
-        3959767965341867,
-        4866910570417184,
-        4465686689890759,
-        5615720743108538,
-        5435435732762547,
-        3662845453356229,
-        4347974489088947,
-        4020481942649044,
-        4766968990416449,
-        3427683391828128,
-        4324696945300421,
-        4038920319757477,
-        3914848659467713,
-        2784528601108890,
-        3603677475541928,
-        4330269181445847,
-        3692677099992104,
-        3944375201780131,
-        2914244242628520,
-        4669103178402997,
-        2120415154339769,
-        4351203892766406,
-        3958653961865523,
-        4617183011246925,
-        3553061274300723,
-        2644789618872756,
-        5695985748545198,
-        3485904244382615,
-        4658037732674632,
-        3393460454375840,
-        4176392294350741,
-        3792699361524032,
-        3422210660288160,
-        3809069678027448,
-        3646469279118118,
-        4457856650816663,
-        3854308257210535,
-        4185145714505529,
-        4523823084064197,
-        4324825144341962,
-        2861391593934118,
-        5791582174703651,
-        3200103552573224,
-        4937317714503084,
-        4651459039209669,
-        3420956177421977,
-        5170420361729218,
-        2150032309288906,
-        4279746774287006,
-        4589902626826812,
-        5768530176573348,
-        4935266025101751,
-        2267602345207133,
-        4214805681374773,
-        5844295412940702,
-        3594808492483373,
-        3719077863402554,
-        3327634147177767,
-        3087865341747362,
-        4250114182511435,
-        4588836430560971,
-        2738379110012177,
-        4353505487763126,
-        3667325663910329,
-        3543083651508383,
-        3557367927084488,
-        4826067383418803,
-        3568272327399840,
-        3289054351276826,
-        5556205515505563,
-        3297993101851936,
-        3532003484976183,
-        2965915913609768,
-        4300702062626643,
-        5118831909680561,
-        3806770712346549,
-        4826222069674151,
-        3736611546798002,
-        5042841731200587,
-        2468887311482791,
-        2998794422922832,
-        3185836509551807,
-        5068121099728943,
-        3762926814055374,
-        2633773102732570,
-        2840471636613428,
-        2467721889915186,
-        3124286136308011,
-        3427701512392488,
-        3251643587187136,
-        4673367421868307,
-        3133952068371643,
-        5427700304185519,
-        4180888708613664,
-        4012671903361453,
-        4211550751529514,
-        2613973779555250,
-        3373999340823225,
-        3839910331516838,
-        3371616780735689,
-        3092350469203506,
-        3730138520791643,
-        4057596061650330,
-        4321579074079140,
-        5246288158659672,
-        4180851659013551,
-        4066457090375875,
-        4506247387266478,
-        3991743042303398,
-        3761944325702483,
-        3639849394071226,
-        4463339192429763,
-        4336963271915588,
-        4146635961235104,
-        5068202545127516,
-        3487999532817054,
-        3213340394700056,
-        4353320684720345,
-        5022012939051059,
-        4100448448118686,
-        2825161918836898,
-        3098869177060626,
-        3879520112438192,
-        3418866104335923,
-        3522242576179224,
-        4824149102181685,
-        3478107153983646,
-        4527234760591301,
-        3921298071197866,
-        4727270840732705,
-        4333729714553287,
-        5434299106331704,
-        5308988182632373,
-        3761818979224771,
-        4249013469062068,
-        3992965686393045,
-        4607522616393278,
-        3537631997784226,
-        4262051154858949,
-        4060923429350564,
-        3879647502560707,
-        2986822623351193,
-        3634446612468649,
-        4311597472515800,
-        3753140165588006,
-        3997162356429220,
-        3084659675684776,
-        4564633324768437,
-        2287534406428346,
-        4309431436945092,
-        3941076398868789,
-        4563329946719053,
-        3616821397860657,
-        2859200346788278,
-        5372724229705388,
-        3635444526947223,
-        4489810431315017,
-        3523219996754335,
-        4090640043196310,
-        3870763875760447,
-        3501367169959584,
-        3872863890399929,
-        3720135076148005,
-        4413884233788568,
-        3888382775959719,
-        4196157599872823,
-        4396289658965447,
-        4266559477757384,
-        3069203574361382,
-        5526604164755492,
-        3319944003247910,
-        4780079085921710,
-        4522808520878276,
-        3523234637371032,
-        4951612045923524,
-        2382027867356104,
-        4217081048449695,
-        4465650020788796,
-        5473861699631522,
-        4795597115775417,
-        2500713262294363,
-        4200527995045429,
-        5773929916128799,
-        3708052948050732,
-        3774042028682300,
-        3451876941034791,
-        3256099603030177,
-        4243507846085454,
-        4434888013921993,
-        2982453181338897,
-        4230349169243831,
-        3789376411605431,
-        3621154339367072,
-        3690413389583815,
-        4710641690323250,
-        3645257594132897,
-        3407815019281177,
-        5466051771879964,
-        3383743459933473,
-        3660664454988853,
-        3123138684314154,
-        4232523074258769,
-        4895611731457457,
-        3852973488695862,
-        4671193337819301,
-        3871856566278068,
-        4809746998359626,
-        2767954467684262,
-        3139543177047635,
-        3378240028073149,
-        4846020677990447,
-        3854201705548750,
-        2864678316479769,
-        3092269985241398,
-        2703030249922865,
-        3296895626826027,
-        3520052696895273,
-        3351719134056893,
-        4495256190834963,
-        3281307722007739,
-        5141825434159278,
-        4186375524222497,
-        3974174090226092,
-        4178575999998506,
-        2794304457221043,
-        3499308343272119,
-        3823432816887720,
-        3518940456867015,
-        3209993643157043,
-        3831271164389980,
-        4027926686829977,
-        4285289951545766,
-        5014285422302295,
-        4177544528166319,
-        4003791765881029,
-        4433688067816876,
-        3931264662386087,
-        3848795804320595,
-        3660749101033144,
-        4399579187752133,
-        4218216544729154,
-        4157647445522080,
-        4847191060914269,
-        3570484771773085,
-        3337568823983385,
-        4306064760475864,
-        4824092180750386,
-        4094975172640671,
-        2998880719925409,
-        3269297093676306,
-        3897121687169968,
-        3558503804632625,
-        3575016445763609,
-        4660304678501684,
-        3530908531910814,
-        4433763513026503,
-        3889423368034472,
-        4606323211897891,
-        4220466585158086,
-        5192403623480374,
-        5047296687347639,
-        3850894848511170,
-        4165446417785780,
-        3968751455336662,
-        4466769951735356,
-        3632187844128931,
-        4207098783437764,
-        4079625588927652,
-        3848846540303813,
-        3164929403310488,
-        3661919899653034,
-        4295121969055448,
-        3802609860391973,
-        4042251319595429,
-        3230887195893671,
-        4474459136085173,
-        2544810101237435,
-        4274254440801985,
-        3925695846254903,
-        4516071339299660,
-        3669588284715312,
-        3049421083316664,
-        5089045654671019,
-        3761893992242072,
-        4343573497252938,
-        3637584363733406,
-        4018080321748887,
-        3934534873577790,
-        3568430260209312,
-        3927858923397819,
-        3780607136822052,
-        4376507544874137,
-        3916961616404647,
-        4204967912240950,
-        4286346944040394,
-        4217088428324295,
-        3246228558908711,
-        5294610957463588,
-        3419994318888741,
-        4645931275920816,
-        4410651617011907,
-        3612315603130008,
-        4760292180890822,
-        2688789767453637,
-        4165409365672608,
-        4357891297651260,
-        5182491662875041,
-        4671324774619579,
-        2706334545945945,
-        4188447184881205,
-        5462782580481568,
-        3803706157622058,
-        3819112603233342,
-        3560726975149351,
-        3401242778607776,
-        4238002632293201,
-        4301832734916295,
-        3199041524651281,
-        4125886294013624,
-        3889435987876277,
-        3686029948692641,
-        3804766483846598,
-        4589719581600049,
-        3711245195106722,
-        3508981488630552,
-        5246164403606044,
-        3459599555804449,
-        3772830603625524,
-        3258372162773547,
-        4175340678956879,
-        4698782092244402,
-        3917877594253879,
-        4535955547353252,
-        3982911391471542,
-        4608537835075146,
-        3029638355025829,
-        3262698269257301,
-        3546455499398331,
-        4653606936770609,
-        3932280310680527,
-        3065895643321624,
-        3309981998061881,
-        2909749697913136,
-        3447516630274347,
-        3597011927093034,
-        3439697637888443,
-        4343532031564052,
-        3412168251884731,
-        4888936002226348,
-        4189664927581730,
-        3941176117586347,
-        4151097196517931,
-        2953743029576628,
-        3611426981716661,
-        3810251824400297,
-        3643176134300869,
-        3311144545740340,
-        3919212622031452,
-        4003752320798104,
-        4255598838696359,
-        4809771148252245,
-        4174239277022639,
-        3953219727769799,
-        4375420923788715,
-        3881782473012648,
-        3921355243045715,
-        3678348394718903,
-        4344613397703880,
-        4119260893411392,
-        4167557539395233,
-        4651469256532062,
-        3643071454075547,
-        3444207215361306,
-        4265402953732311,
-        4648162526502961,
-        4089498676854687,
-        3149510180008096,
-        3416634595675411,
-        3910323202780080,
-        3679449807912495,
-        3616795736203290,
-        4517353258237235,
-        3578209265346718,
-        4354587796326344,
-        3861945101424807,
-        4505166927236132,
-        4124797790077382,
-        4979095806807093,
-        4814193365358521,
-        3927874211368128,
-        4098372846887862,
-        3947838846957783,
-        4344710864453178,
-        3711350796644516,
-        4158740798084034,
-        4093927823600804,
-        3822445772303815,
-        3319948184572311,
-        3683897776706476,
-        4281942182561496,
-        3842185561814052,
-        4079642225496487,
-        3354026180665254,
-        4395282077469877,
-        2770201114764988,
-        4246772550313663,
-        3911413060962617,
-        4474307874624331,
-        3712461446885679,
-        3216551539446202,
-        4842751143710377,
-        3867451797740440,
-        4217128175799370,
-        3736553420964253,
-        3958713263964056,
-        3985111866734908,
-        3625598819813024,
-        3975154557084348,
-        3828984704332578,
-        4344627474836634,
-        3938944998088871,
-        4212676566284084,
-        4192895830445516,
-        4177511776105924,
-        3396864862653736,
-        5091204516278309,
-        3502453388795683,
-        4532675395724722,
-        4313888681633986,
-        3688199477483159,
-        4592062597436616,
-        2959267869424579,
-        4122532836786849,
-        4265526543002173,
-        4926305977366944,
-        4562449086699966,
-        2888864605742423,
-        4177463873472053,
-        5186817769856544,
-        3883966741930792,
-        3856488207789120,
-        3651984957961510,
-        3524394648674463,
-        4234698053024595,
-        4189670190890693,
-        3389243334513938,
-        4041216373831352,
-        3970803196303795,
-        3738810125461667,
-        3901526855849413,
-        4481988638124337,
-        3769534067595683,
-        3594752916798232,
-        5051564122165789,
-        3525561389595937,
-        3870700820055090,
-        3371616483074605,
-        4126955719378765,
-        4527243234391474,
-        3975081043520055,
-        4420508564058275,
-        4070875668223928,
-        4437015352440393,
-        3256137736847269,
-        3368259833769560,
-        3693781592497337,
-        4488680852944946,
-        3999361786792911,
-        3237425217475864,
-        3495806832548155,
-        3087880233754927,
-        3577248524063019,
-        3660778226503467,
-        3514479586660793,
-        4213796629371157,
-        3525434180453562,
-        4667932676720811,
-        4192955807598116,
-        3914777362721194,
-        4128014829197868,
-        3093389185328052,
-        3709255855022771,
-        3798168464885675,
-        3748721591375042,
-        3398002602993206,
-        3993962893716061,
-        3982873940168087,
-        4231406089816489,
-        4631645959361619,
-        4172034880208303,
-        3912542221222088,
-        4328147420298665,
-        3843296205747626,
-        3981821396697938,
-        3690448520308405,
-        4298442224807114,
-        4038996806203454,
-        4175266597140130,
-        4481037428203615,
-        3705759847897754,
-        3534355080461595,
-        4230236021428438,
-        4494224044990513,
-        4086218117840800,
-        3278150079410335,
-        3541981597469972,
-        3921324085177264,
-        3781704114044462,
-        3650878982643739,
-        4394195061194034,
-        3620009488509086,
-        4287508452886473,
-        3838863270975653,
-        4420503451733029,
-        4045623549247941,
-        4793276050050100,
-        4610777663412154,
-        3994956090920125,
-        4044494087267255,
-        3930227861125335,
-        4238046819663416,
-        3777320012804262,
-        4116977198666689,
-        4106029156625572,
-        3799345284672968,
-        3452978478895511,
-        3702579401233325,
-        4270959138277079,
-        3872966647395363,
-        4109335074132392,
-        3456275519037348,
-        4328201392245942,
-        2969204923623101,
-        4225886388070076,
-        3900426931898684,
-        4439139064451914,
-        3746540127301935,
-        3362790604083643,
-        4630542030999208,
-        3954317101177753,
-        4110474198518858,
-        3821227082727836,
-        3911439626780569,
-        4024693878225211,
-        3672872714815136,
-        4015850571653821,
-        3866367290307361,
-        4319343401217179,
-        3956531944661159,
-        4219283695957811,
-        4114836537986511,
-        4144531120436674,
-        3522211728657705,
-        4915285598138405,
-        3569520101875490,
-        4439211799225780,
-        4231420471683265,
-        3750886394517143,
-        4446923295691978,
-        3196760891915200,
-        4088451461923490,
-        4187456379693628,
-        4702005995764127,
-        4467870137735616,
-        3047204068205909,
-        4168677706794550,
-        4943836826689057,
-        3948834969281319,
-        3886168976305219,
-        3730048935982374,
-        3627754236354719,
-        4230295170480982,
-        4094002469551810,
-        3554158256772370,
-        3973040605378232,
-        4034577548253617,
-        3780594381170852,
-        3982893528585667,
-        4388548796328241,
-        3819024834451875,
-        3665129572350743,
-        4881151352361502,
-        3582728338586912,
-        3954275506930737,
-        3466170046013999,
-        4088467438716747,
-        4377696757364147,
-        4025683934014008,
-        4321554121486497,
-        4137948419659706,
-        4290781503813192,
-        3449651905232804,
-        3459526539816538,
-        3819118661786807,
-        4351242560731188,
-        4055446536670159,
-        3383665219802391,
-        3651943780260157,
-        3239621149270318,
-        3687190819819819,
-        3711351460646699,
-        3579363784085943,
-        4106050386647318,
-        3624404310901946,
-        4475516922890411,
-        4196247896098341,
-        3891679022442920,
-        4108229789456941,
-        3214342704407477,
-        3794993590870705,
-        3788282384189357,
-        3835576559391936,
-        3470567412262455,
-        4055521711139420,
-        3965291947593111,
-        4212711704644010,
-        4477710563939409,
-        4170931472072112,
-        3882858623647945,
-        4292967337541031,
-        3814706349094316,
-        4030194399363921,
-        3700348281120436,
-        4261065534713036,
-        3974125882439740,
-        4181874398951075,
-        4333696418455648,
-        3757450710309530,
-        3611310685732124,
-        4199464720371924,
-        4360077578608689,
-        4082934875258785,
-        3385899661062302,
-        3647536853617940,
-        3929024956951472,
-        3867465880501805,
-        3677265916387356,
-        4289730441657648,
-        3654110446446751,
-        4232525214533578,
-        3819078633756836,
-        4350133896481831,
-        3980744705196484,
-        4630546440653876,
-        4433751046494140,
-        4052140755602619,
-        4001610981319609,
-        3914818583558359,
-        4147877194776118,
-        3831194869887143,
-        4080708607906751,
-        4114830344940708,
-        3780644722994634,
-        3567318686683542,
-        3717964370711471,
-        4261073324705494,
-        3896052494283810,
-        4133529022976425,
-        3539833965830051,
-        4271017922809016,
-        3140722016315069,
-        4210496576530106,
-        3891638350219582,
-        4407266642072393,
-        3771824191746351,
-        3487038899818941,
-        4449119647567527,
-        4024688925547418,
-        4021412676242506,
-        3893804372410779,
-        3874060386942874,
-        4054380419938617,
-        3712450968340128,
-        4048847589696190,
-        3894954052219680,
-        4298456434977948,
-        3969722053337254,
-        4224789301393202,
-        4049970446061009,
-        4119246107030976,
-        3624468448742698,
-        4765754422980645,
-        3621194323910433,
-        4362241817322934,
-        4162147072878784,
-        3804774803527319,
-        4322675386619083,
-        3402368212204478,
-        4060966486131363,
-        4122581161617980,
-        4507392828897695,
-        4386488147663298,
-        3183551822505298,
-        4160989441656375,
-        4732740245249569,
-        4001609240470309,
-        3908154371910726,
-        3794919177385253,
-        3712421187625119,
-        4228092519676760,
-        4015928545656512,
-        3697084557743379,
-        3919159830918840,
-        4084057578740144,
-        3812482361665701,
-        4048866502317506,
-        4307201032825138,
-        3861916518799780,
-        3722310612630294,
-        4732727339373088,
-        3631100403039520,
-        4024654309966896,
-        3542032717374000,
-        4057676947933000,
-        4251241904354741,
-        4069686400215608,
-        4239091951333536,
-        4188527826638781,
-        4169836020889158,
-        3612379614609316,
-        3535398875508316,
-        3926864619429045,
-        4237993256679478,
-        4101633803373519,
-        3504615650170134,
-        3780591864453439,
-        3368270979211565,
-        3780641783992620,
-        3750930518691628,
-        3634350498337205,
-        4016994902989079,
-        3709078777709753,
-        4311688472037546,
-        4198441681192486,
-        3874079985789351,
-        4093940966070830,
-        3318802475983797,
-        3868639920956080,
-        3779494070814638,
-        3905940196086973,
-        3531038130890297,
-        4107187340487260,
-        3952105854700950,
-        4198416037464492,
-        4347964961854543,
-        4169829272550832,
-        3860870802817226,
-        4265482763222438,
-        3792714233820589,
-        4068672871908176,
-        3706948165527220,
-        4231384218709198,
-        3923548610492474,
-        4188480590542500,
-        4207246935597152,
-        3801442576194201,
-        3675073897086237,
-        4174188696277202,
-        4244623749947442,
-        4079649083195297,
-        3477156971606173,
-        3734400144313621,
-        3934525598297008,
-        3938933996322348,
-        3695956537565212,
-        4201760376241455,
-        3683810942740640,
-        4188538703595467,
-        3803690701396131,
-        4295157638761512,
-        3927961966100931,
-        4492006221941811,
-        4282013868890045,
-        4101627363019961,
-        3970823175021499,
-        3901611014256855,
-        4072002697969204,
-        3874074879652009,
-        4048835916698558,
-        4120331656719525,
-        3765244307467723,
-        3664068051390869,
-        3728953039033265,
-        4254484167624405,
-        3912542345933858,
-        4152224474812842,
-        3606900812734370,
-        4224831180786873,
-        3288050793375421,
-        4198404226787000,
-        3883947938384192,
-        4380889765090119,
-        3791611906666799,
-        3593694473294270,
-        4298484127501989,
-        4079667050912667,
-        3948843963255881,
-        3953186046820763,
-        3845476301258651,
-        4075270869154104,
-        3743234068891297,
-        4075245256925886,
-        3914744855720735,
-        4281966710336669,
-        3978515323986085,
-        4229193785112370,
-        3997197908954579,
-        4099457712633278,
-        3705834046164267,
-        4639312590008357,
-        3661874101542688,
-        4300665804301752,
-        4104968973461694,
-        3847665681127064,
-        4218219090154700,
-        3578288987896764,
-        4041177421169316,
-        4068701731433019,
-        4341366830922142,
-        4317203604724164,
-        3301206805914960,
-        4155498589685305,
-        4551329136500257,
-        4042289286931236,
-        3925743063968840,
-        3847694791537956,
-        3781694171455647,
-        4226990454897498,
-        3953249530298045,
-        3818022103340308,
-        3878474270783160,
-        4120342933739950,
-        3835573712791719,
-        4102744446014912,
-        4237945616312626,
-        3897109877316004,
-        3767395683482389,
-        4605192705659425,
-        3671776960232736,
-        4084036252550192,
-        3602502897689137,
-        4033484466833222,
-        4143480494634422,
-        4107088710298168,
-        4172022810144927,
-        4223713400788927,
-        4070880771307076,
-        3747619534340005,
-        3599175644294749,
-        4015919953665203,
-        4145634674341944,
-        4139023635532750,
-        3604674555090198,
-        3886149131901249,
-        3474929369424171,
-        3857601416712493,
-        3780614777917228,
-        3680539106824627,
-        3945530532288791,
-        3780557360678072,
-        4172049546217642,
-        4200636540421671,
-        3860880472566182,
-        4081850092591664,
-        3406768634012597,
-        3931294222426798,
-        3772903439042480,
-        3960911744390331,
-        3580514270635580,
-        4148959513586267,
-        3941117041020310,
-        4188519088409005,
-        4238011106595916,
-        4168727878860210,
-        3845479381319882,
-        4246793208839589,
-        3778419237467567,
-        4097256814068559,
-        3711348087940788,
-        4208298630819024,
-        3886165344647224,
-        4193985794373285,
-        4099490090590303,
-        3837735848073880,
-        3725644580175134,
-        4152208926019792,
-        4145663267315762,
-        4077460656062370,
-        3549723122004123,
-        3805869870222614,
-        3938925789014959,
-        3995008949878315,
-        3710249515409437,
-        4129184950795565,
-        3709111111477409,
-        4153349494294475,
-        3791600230570145,
-        4251176632060970,
-        3887275198005697,
-        4374357127597107,
-        4152267595585471,
-        4142316401544375,
-        3947732219208637,
-        3890604750698711,
-        4008224171900467,
-        3907059419377834,
-        4023558148297660,
-        4125831761325221,
-        3753143903612363,
-        3743226572886420,
-        3738843672777651,
-        4247893132150484,
-        3924635091252257,
-        4165421295161772,
-        3658575168724897,
-        4186342362860731,
-        3413390143973053,
-        4191808764618422,
-        3877355696523587,
-        4358909190312773,
-        3804803626348847,
-        3682757324378559,
-        4173137912794788,
-        4121450232224668,
-        3890569170390089,
-        4002670506492314,
-        3824587992317851,
-        4088464871848246,
-        3768520148436642,
-        4097243133469375,
-        3927938724328222,
-        4269874361511070,
-        3985110511558821,
-        4232497281464114,
-        3955419683343829,
-        4085166071723451,
-        3768507409960237,
-        4534860722073637,
-        3690459923013407,
-        4253384248403386,
-        4058786796153020,
-        3881758453225112,
-        4131355383043277,
-        3726722107898809,
-        4025785731891878,
-        4025818223225402,
-        4201729112799646,
-        4260016106396102,
-        3399069372851533,
-        4151105907689019,
-        4396305233862177,
-        4073074132050723,
-        3937835138067531,
-        3890575069869347,
-        3835573053759647,
-        4224789684190044,
-        3902666619895483,
-        3919169916818708,
-        3848784767235768,
-        4145632770464173,
-        3852067592153256,
-        4144527359677886,
-        4179683035031860,
-        3925704556108197,
-        3802583942511380,
-        4496348428227106,
-        3705857253227807,
-        4132421603116079,
-        3649779744563762,
-        4015889861461827,
-        4054412259767736,
-        4138990510238264,
-        4117048163299486,
-        4246804079646657,
-        3991716597724739,
-        3857570687680421,
-        3650856846306911,
-        4089582931074225,
-        4073067168135226,
-        4169815056272333,
-        3684941580539157,
-        3969715362404675,
-        3561795477512490,
-        3919169095258414,
-        3802603127623469,
-        3717930146550193,
-        3889458519857432,
-        3841038948975799,
-        4056600145561770,
-        4201732827940391,
-        3849881325431204,
-        4073056814996018,
-        3480440202011572,
-        3985155250365101,
-        3767411111200690,
-        4003789605098681,
-        3618995562931774,
-        4181937607846490,
-        3933425286483349,
-        4181920942934446,
-        4147848864076873,
-        4168726802759091,
-        3835584847528139,
-        4234700053790115,
-        3768522824889777,
-        4119244626641741,
-        3714647828162228,
-        4189610150571218,
-        3859777195735094,
-        4197290633295526,
-        4010425749217375,
-        3866330660166295,
-        3766321135795487,
-        4134625457967309,
-        4063196265062451,
-        4075269947883426,
-        3609095267872922,
-        3861946031344919,
-        3941126017608622,
-        4040088787811883,
-        3720144715440158,
-        4070904653692203,
-        3728911575115938,
-        4125858075002827,
-        3782807355496608,
-        4219290388139052,
-        3857584889020863,
-        4276499377294388,
-        4044512226580416,
-        4175307651108021,
-        3933437893944255,
-        3881799658404054,
-        3957641128197682,
-        3931248135041195,
-        4001576902300602,
-        4128032392178854,
-        3743243731496396,
-        3808092517749139,
-        3745437114471349,
-        4244599155820242,
-        3931230950306849,
-        4175318775845293,
-        3697056057057184,
-        4155551200595133,
-        3517839579735741,
-        4187411655403189,
-        3872961404569925,
-        4340225406112579,
-        3813598105612592,
-        3756426610676159,
-        4071981223251618,
-        4151138383764381,
-        3844389140302920,
-        4042258154209690,
-        3810295814143900,
-        4096161316796724,
-        3786110452418211,
-        4113741573612223,
-        3936734681035549,
-        4261079876742303,
-        3989507347488932,
-        4234699924535090,
-        3924635903577558,
-        4075271940847033,
-        3815787477536046,
-        4449100149813284,
-        3710250054770462,
-        4218197992285627,
-        4022500626671802,
-        3907053254039193,
-        4060984887874766,
-        3852065752939447,
-        4015891198624423,
-        3992830722976313,
-        4085181139777949,
-        4211626983578056,
-        3480438192285002,
-        4146712018126397,
-        4265469245775393,
-        4095063421543202,
-        3945530105703502,
-        3922460500751651,
-        3876257126228127,
-        4224788608351069,
-        3865279057903289,
-        4002726752998677,
-        3828991808648887,
-        4162126112430508,
-        3863063376898217,
-        4176414266693052,
-        4131314314225973,
-        3948800200890789,
-        3827875658152723,
-        4405095129666084,
-        3733341416504606,
-        4170909873292335,
-        3684962366972467,
-        4002693974083393,
-        3980738664871354,
-        4165392202689080,
-        4074167876448413,
-        4261098263877571,
-        3930144342406721,
-        3944432231972774,
-        3692641638887008,
-        4148953197632687,
-        4016992337000508,
-        4192908822531020,
-        3747615883990293,
-        4033489579219269,
-        3629968949190952,
-        3968643086078256,
-        3816895567548205,
-        3748722506551727,
-        3846579842439449,
-        3889424433628341,
-        3960941954861226,
-        4202829786940968,
-        3842181787576739,
-        4067561267370547,
-        3542016471409588,
-        4029123224576684,
-        3764116465092531,
-        4034573643994295,
-        3649780677011008,
-        4207220866198104,
-        3927931079593365,
-        4177522357979568,
-        4075279345128519,
-        4168726264184245,
-        3831187335659723,
-        4228103786708386,
-        3763024862262707,
-        4133536529564491,
-        3715747874825908,
-        4177517935176915,
-        3842185006282804,
-        4200594264651432,
-        3937854754005086,
-        3888326792665751,
-        3797103295249696,
-        4120338780623051,
-        3995023451365429,
-        4074177007157154,
-        3654174299975834,
-        3905927430999320,
-        3942226198358957,
-        4074173644209707,
-        3725641869352991,
-        4024720327327018,
-        3745411759827107,
-        4107163688912842,
-        3775113052919967,
-        4195100860353581,
-        3835592101740990,
-        4196234082257973,
-        3955449227253696,
-        4202800135097523,
-        3924641261560770,
-        3875195334981844,
-        3916954763410994,
-        3948839915679916,
-        3983992092595128,
-        4129132706884775,
-        3736643168398796,
-        3859765531693459,
-        3749832607306679,
-        4241303838099152,
-        3935628323501089,
-        4180817539584429,
-        3723442989359006,
-        4132457828338880,
-        3603598123787965,
-        4185213033096884,
-        3869665685244231,
-        4325938192552769,
-        3817995344195889,
-        3815801977901504,
-        3992815035616929,
-        4172030040415134,
-        3810303738645574,
-        4073048635687322,
-        3801500792111005,
-        4100559361734962,
-        3799303112935076,
-        4125840625853119,
-        3941132591756060,
-        4255583390379168,
-        3990606320410787,
-        4235801982891827,
-        3900448388795864,
-        4068675674289591,
-        3849873003842864,
-        4380931495948324,
-        3723443520200478,
-        4192907744257469,
-        3995011221825720,
-        3926849021236889,
-        4004908312827086,
-        3953220143217589,
-        4009294798111401,
-        3967540475603512,
-        3990623265880477,
-        4173135479462345,
-        3547512555906375,
-        4144516078601791,
-        4157722063134241,
-        4109356398732065,
-        3949927210331216,
-        3946649350763810,
-        3905945546203296,
-        4223688558148446,
-        3837788174958263,
-        4070891635004694,
-        3816896103462582,
-        4170922471004588,
-        3868561335724202,
-        4199504812643770,
-        4091739673700663,
-        3967496457640357,
-        3846569365027603,
-        4330333432304165,
-        3754229315583262,
-        4200600977228848,
-        3709150544847412,
-        3994996316587838,
-        3923558953137596,
-        4186293787519543,
-        4041182926336157,
-        4266595953481669,
-        3883965250926143,
-        4012601945292711,
-        3724530021903968,
-        4196229507898541,
-        3976310535485502,
-        4209404311587787,
-        3794896354350357,
-        4080770585794886,
-        3683847965188391,
-        4007123035017521,
-        3825690852642604,
-        3771816943505838,
-        3815795256842522,
-        3929012483736756,
-        3885075108464811,
-        4202828039882281,
-        3837781858871713,
-        4063164426590773,
-        3590397796623283,
-        4065396900012715,
-        3760821014071221,
-        4056562261742773,
-        3671769967027779,
-        4224808886250071,
-        3924634822872469,
-        4175323065108913,
-        4018103392277572,
-        4168726128917943,
-        3828988579266762,
-        4224805652512161,
-        3760825569129908,
-        4143431057589065,
-        3715748007863989,
-        4168723315797204,
-        3831190021470258,
-        4203896688441001,
-        3879578081828956,
-        3904823757068951,
-        3820189947837728,
-        4109349028204744,
-        3938945937186870,
-        4073082456604578,
-        3688258350674073,
-        3937813934968089,
-        3942226465483692,
-        4098362896481835,
-        3727840757342239,
-        3988432680009000,
-        3758611665479844,
-        4092868155295690,
-        3770716614662303,
-        4179707426245679,
-        3821296701948348,
-        4132461596511286,
-        3883978817148865,
-        4223694476102833,
-        3920243078996932,
-        3869692268804307,
-        3885065566043697,
-        3959834761162926,
-        3970803719443382,
-        4130232619461801,
-        3731143057108428,
-        3899344857911698,
-        3753129528693689,
-        4239106958919374,
-        3936727565251618,
-        4184116743590318,
-        3742133743706013,
-        4114862954138818,
-        3672864665298620,
-        4185213166266035,
-        3867468538415433,
-        4313848526246719,
-        3820193962963250,
-        3863082181005760,
-        3932340949356192,
-        4185224847891359,
-        3785014699101253,
-        4097240974311834,
-        3797103280373661,
-        4101658872445232,
-        3808098264336038,
-        4134639667471038,
-        3942232102335259,
-        4251186013383841,
-        3991705562292386,
-        4236903236597556,
-        3885056565038553,
-        4065377674573237,
-        3872963146353970,
-        4329255383068707,
-        3730040184954654,
-        4176414260995519,
-        3974119289792694,
-        3940046243059354,
-        3960926768993486,
-        4034583459068852,
-        4005996664439467,
-        3949947078584887,
-        3914757090572702,
-        4142342436575690,
-        3600292329366852,
-        4142319199946305,
-        4070864662814241,
-        4118152086741792,
-        3952125694880851,
-        3964241265620256,
-        3926837471158432,
-        4223688288664414,
-        3817994948066997,
-        4123664294532375,
-        3810298494072501,
-        4175320783985068,
-        3871860137601195,
-        4215998021047735,
-        4059860138961209,
-        3981793594530213,
-        3857565820205842,
-        4269864313016870,
-        3770719839763741,
-        4223693938312240,
-        3724542898790965,
-        3989498085394236,
-        3878475078055359,
-        4203894825118263,
-        4018093581398172,
-        4268795109119943,
-        3850980031198780,
-        4062079961989032,
-        3748721153093217,
-        4231411862002860,
-        3947723362531393,
-        4221500949482441,
-        3828982417528085,
-        4113757271169352,
-        3723432525635877,
-        4034608539554099,
-        3830088494534444,
-        3789412749234605,
-        3794905605593371,
-        3958703587673266,
-        3825701071620268,
-        4203926475933225,
-        3834482113538464,
-        4060966206937656,
-        3628882980840370,
-        4093976142193323,
-        3758624001329078,
-        4069755458213043,
-        3687162590193222,
-        4238000336972373,
-        3921337627282837,
-        4174223418476977,
-        3974121848181826,
-        4168726128393657,
-        3827889066852554,
-        4223706273791393,
-        3760825568343478,
-        4147828430914374,
-        3715748007339702,
-        4163226829171925,
-        3825692461365296,
-        4206098795820715,
-        3834496086581339,
-        3916921601874583,
-        3836680605187361,
-        4101656469016773,
-        3896062965719096,
-        4071986430312354,
-        3712446931595416,
-        3960904212352282,
-        3943325976456107,
-        4115954945424940,
-        3728940268183584,
-        3963141223496999,
-        3767412183099558,
-        4084070851430345,
-        3768518663182494,
-        4169811819236400,
-        3812499532169658,
-        4081883385171000,
-        3826802461775809,
-        4240189965683887,
-        3918043920344007,
-        3866389702801617,
-        3861973267529265,
-        3966431694876846,
-        3959813162242996,
-        4130232752762026,
-        3727842908990923,
-        3927929739727250,
-        3754228232786875,
-        4238008652629708,
-        3936727564465187,
-        4186316033970606,
-        3752028808470428,
-        4102766444039365,
-        3726738581546683,
-        4185213165741746,
-        3865270721022283,
-        4305056321737533,
-        3821293339324724,
-        3898267622511040,
-        3888359806996127,
-        4191822183603105,
-        3768521887452227,
-        4113735926759834,
-        3794904524111774,
-        4101658871920942,
-        3813595283900071,
-        4140139235467966,
-        3942232101810970,
-        4248987391601826,
-        3991705561637025,
-        4238003685521205,
-        3874062251445721,
-        4064278430201267,
-        3886157685132596,
-        4289673496227875,
-        3733338583916317,
-        4166518116591040,
-        3960924342331572,
-        3948844479633051,
-        3929040122156238,
-        4098354724010930,
-        4004897285980844,
-        3937851777100341,
-        3856483101964702,
-        4119247586482635,
-        3639877158774082,
-        4141221162354244,
-        4001598509932064,
-        4122549997331232,
-        3953225071111253,
-        3975236111234335,
-        3940032278634657,
-        4223688288140127,
-        3805898974445235,
-        4164343400551704,
-        3808099200546484,
-        4176420294302124,
-        3871860136683692,
-        4225894025991605,
-        4034576332466491,
-        3991691745909156,
-        3864163692657426,
-        4222588662829607,
-        3782812854566172,
-        4239089379132465,
-        3733338586538550,
-        3987298792261434,
-        3844387393648065,
-        4218195315223094,
-        4001601172533404,
-        4268795108333513,
-        3828990063015482,
-        4097264328441769,
-        3765215166541409,
-        4256699148983466,
-        3930131306903619,
-        4229198870301639,
-        3852072962692373,
-        4135748304443721,
-        3750921787875620,
-        4054398134440245,
-        3832287382261548,
-        3802609435234732,
-        3781712268089628,
-        3981796682843313,
-        3780620820809901,
-        4203925803402793,
-        3833382063204767,
-        4059867096652346,
-        3657472024191921,
-        4115960194441899,
-        3756426452240311,
-        4077451365897357,
-        3697057790092819,
-        4245695035648533,
-        3920238918733190,
-        4174223418083725,
-        3942235201213456,
-        4168726128426895,
-        3827889066590355,
-        4223706273267080,
-        3760825568081294,
-        4150027184161554,
-        3715748007313295,
-        4161028206734486,
-        3823493436667916,
-        4207200452310668,
-        3800409745137687,
-        3925719838841478,
-        3846574730165513,
-        4095062348370065,
-        3863076136296463,
-        4071988842692489,
-        3727839822803078,
-        3975198128934151,
-        3943325976325003,
-        4125850547584524,
-        3728940267790344,
-        3944447642844426,
-        3775111981656202,
-        4079672265951123,
-        3766320175356040,
-        4165413636672525,
-        3809200592404878,
-        4044499582454799,
-        3785019806586769,
-        4251187092212876,
-        3918043919688595,
-        3863088345544853,
-        3845478844874253,
-        3969730094231692,
-        3952119798141837,
-        4130232752499851,
-        3725642809896339,
-        3948818846110085,
-        3755327340057488,
-        4236909809993363,
-        3936727564334089,
-        4186316167270796,
-        3757526095945607,
-        4095068652063891,
-        3767419030136463,
-        4185213165698957,
-        3864172012996884,
-        4298462067266319,
-        3821293338931470,
-        3924656568865169,
-        3858672450932360,
-        4194021339503497,
-        3757526634466321,
-        4124732516417927,
-        3793805011566472,
-        4101658871922572,
-        3816893549037195,
-        4143438975558288,
-        3942232101810951,
-        4248987525033097,
-        3991705561637000,
-        4238004086601486,
-        3868565093862807,
-        4064278429545869,
-        3892754886495502,
-        4262186237947913,
-        3733338582998792,
-        4161020287919505,
-        3951028198582413,
-        3954343242716807,
-        3905949837431956,
-        4146732961299341,
-        4003797773828748,
-        3931254168496653,
-        3812502765435272,
-        4102751149119892,
-        3670665358943504,
-        4140122454197778,
-        3948824361164296,
-        4123649373561608,
-        3953225070586903,
-        3981833179297032,
-        3946629748564105,
-        4223688288008985,
-        3799301096619661,
-        4194028062299398,
-        3808099199497869,
-        4176420293908876,
-        3871860136421516,
-        4230292205016461,
-        4016987765844240,
-        3998290557753737,
-        3867462494141189,
-        4186307190182411,
-        3790508360121607,
-        4250085968659469,
-        3737736362517006,
-        3986199145498382,
-        3820195985896850,
-        4228096014772750,
-        3991705699741831,
-        4268795108327315,
-        3815795920074255,
-        4120354068037515,
-        3776211219721753,
-        4274290257878155,
-        3919136187611154,
-        4233597720021906,
-        3866367012967686,
-        4147843465550099,
-        3769614555226377,
-        4066491819675918,
-        3832287381606155,
-        3811407135854987,
-        3774016086726919,
-        3998291635160204,
-        3748734710450316,
-        4203925399701003,
-        3832282281830792,
-        4058767718324752,
-        3678363949671308,
-        4131348788454027,
-        3756427255842703,
-        4080749630379149,
-        3702555078092307,
-        4250092139883029,
-        3920239185726854,
-        4174223418083725,
-        3920244427854864,
-        4168726128426896,
-        3827889066540947,
-        4223706273218440,
-        3760825568133007,
-        4151126694871825,
-        3715748007313295,
-        4159928962362518,
-        3823493436012556,
-        4208301438105228,
-        3777318923280406,
-        3930119090559622,
-        3853170992135433,
-        4091765823738001,
-        3837786291576848,
-        4070890804576137,
-        3737735156527238,
-        3983994353814791,
-        3943325976297355,
-        4131348103888396,
-        3728940267798408,
-        3933451315330313,
-        3779512038156427,
-        4077472972687250,
-        3765220931115144,
-        4163214612237325,
-        3807001299141006,
-        4017011385043983,
-        3753133025400721,
-        4258885147643020,
-        3918043919744916,
-        3861987085940884,
-        3835582163598861,
-        3970829605073036,
-        3946624518558604,
-        4130232752471948,
-        3724542759824787,
-        3962011908624772,
-        3755327204922256,
-        4236910077118098,
-        3936727564353417,
-        4186316167008652,
-        3759724983410567,
-        4090669798280339,
-        3797104631670415,
-        4185213165698957,
-        3864172280252692,
-        4294066031137551,
-        3821293338951567,
-        3942249288634769,
-        3838880968871560,
-        4195120850213769,
-        3752028940274704,
-        4132430034846087,
-        3793805011435400,
-        4101658871922571,
-        3817992925529739,
-        4144539156177552,
-        3942232101814151,
-        4248987524508809,
-        3991705561661320,
-        4238004219770639,
-        3866366337600919,
-        4064278429414796,
-        3894953908047119,
-        4244594316668937,
-        3733338582736648,
-        4159920640763281,
-        3946629747714189,
-        3956542800615048,
-        3891655780603028,
-        4180817548082060,
-        4003797773697676,
-        3926855986194957,
-        3781716435138952,
-        4090653832665492,
-        3691557418247440,
-        4140122855540243,
-        3910343327604232,
-        4124748884534024,
-        3953225070608279,
-        3985131578651912,
-        3949928415961225,
-        4223688288042904,
-        3796002291334796,
-        4214917302768903,
-        3808099199366797,
-        4176420293902220,
-        3871860136411020,
-        4232491361179021,
-        4003796172515601,
-        4002689675778441,
-        3868562138807045,
-        4159920651620875,
-        3796005111250183,
-        4256683975459854,
-        3739935384592910,
-        3986199145105166,
-        3804801477129618,
-        4235796349676045,
-        3986208274116743,
-        4268795108327316,
-        3809198982034958,
-        4133548203900812,
-        3782808690175513,
-        4285284834532490,
-        3914738138871827,
-        4235797010140049,
-        3872964348548358,
-        4153341155285267,
-        3780610205229321,
-        4074187861709071,
-        3832287381475083,
-        3815806253617547,
-        3771817195985160,
-        4009288358904972,
-        3727843851241612,
-        4203925264827915,
-        3832282281175432,
-        4058767717931536,
-        3692658403255180,
-        4143440190546571,
-        3755328145557391,
-        4081849140958348,
-        3705853477447188,
-        4252290758519316,
-        3920239185071494,
-        4174223418130317,
-        3905950370894863,
-        4168726128426897,
-        3827889066540946,
-        4223706273218440,
-        3760825568133007,
-        4151126694609680,
-        3715748007313296,
-        4158829450210454,
-        3823493435948939,
-        4208302375925389,
-        3760825440280598,
-        3932318782675590,
-        3855369745120521,
-        4089568005951632,
-        3821292943056912,
-        4070891607654281,
-        3742133066985606,
-        3987293021211911,
-        3943325976297354,
-        4133547125964300,
-        3728940267798408,
-        3926853571984649,
-        3781712400967819,
-        4077472837552018,
-        3765220930459784,
-        4163214611713037,
-        3807001298354573,
-        3999419061373968,
-        3732241629452177,
-        4264383509122187,
-        3918043919744917,
-        3860886498080915,
-        3828984420515341,
-        3970829604679821,
-        3943327457448844,
-        4130232752471948,
-        3723442978712979,
-        3969707950526852,
-        3755327204660113,
-        4236910076462738,
-        3936727564353418,
-        4186316166987660,
-        3759724982755207,
-        4088470505016468,
-        3816895031862926,
-        4185213165698957,
-        3864172413683989,
-        4290768701985550,
-        3821293338951567,
-        3954344182485392,
-        3828985226727047,
-        4195120849951625,
-        3749829915708432,
-        4135728970547591,
-        3793805011386248,
-        4101658871922571,
-        3817992925005451,
-        4145638800712335,
-        3942232101814151,
-        4248987524508810,
-        3991705561661320,
-        4238004219377423,
-        3865266825055639,
-        4064278429368204,
-        3894953907260687,
-        4234698843484168,
-        3733338582744968,
-        4159920640107921,
-        3944430589061260,
-        3957642445018760,
-        3882859416786068,
-        4203907153853324,
-        4003797773647757,
-        3925756339300877,
-        3760825844365704,
-        4084055148878228,
-        3704752360072463,
-        4140122988840468,
-        3882856740150792,
-        4124748884534024,
-        3953225070608280,
-        3986231089362183,
-        3949928415043722,
-        4223688288042904,
-        3794902644309644,
-        4227010987873543,
-        3808099199418252,
-        4176420293902220,
-        3871860136411020,
-        4233590872151436,
-        3995001821178129,
-        4004889234200969,
-        3868562138413828,
-        4142329669997067,
-        3798203864759559,
-        4259983045379086,
-        3739935384068622,
-        3986199145152398,
-        3796004575786387,
-        4240196808174093,
-        3984009249550471,
-        4268795108327316,
-        3806999957206541,
-        4140145271046028,
-        3786107491921432,
-        4290781987921034,
-        3913638625933331,
-        4236896655068049,
-        3876263015945478,
-        4155540311054611,
-        3786108029575432,
-        4077486126321936,
-        3832287381487499,
-        3819105323536779,
-        3770717683439880,
-        4015886365705355,
-        3714649574344845,
-        4203925264434699,
-        3832282281175431,
-        4058767717891985,
-        3700355519292300,
-        4151134620656268,
-        3755328278857615,
-        4081849140565132,
-        3706952988288533,
-        4252290623121939,
-        3920239184940422,
-        4174223418130317,
-        3898253652923407,
-        4168726128426897,
-        3827889066540946,
-        4223706273218440,
-        3760825568133008,
-        4151126694625168,
-        3715748007313296,
-        4158829450079382,
-        3823493435948939,
-        4209402423113357,
-        3750929430487061,
-        3933418561297030,
-        3856469121481993,
-        4087369517731983,
-        3810297287417873,
-        4070891874647945,
-        3743232577302662,
-        3988392531660039,
-        3943325976297354,
-        4134646636805645,
-        3728940267798408,
-        3923554766830857,
-        3783912093214859,
-        4077472837289873,
-        3765220930328712,
-        4163214611581966,
-        3807001298403213,
-        3988423808125969,
-        3719047084251025,
-        4266582933458059,
-        3918043919744917,
-        3859786582096019,
-        3826785127120398,
-        3970829604683661,
-        3942228749030284,
-        4130232752471949,
-        3723442978188690,
-        3973006215139716,
-        3755327204687761,
-        4236910076428177,
-        3936727564353418,
-        4186316166987660,
-        3759724982763398,
-        4087370858253461,
-        3828989254100622,
-        4185213165698957,
-        3864172413421845,
-        4289669859611406,
-        3821293338951568,
-        3959841872875920,
-        3824587043638919,
-        4195120849944458,
-        3749829915053071,
-        4136828749300103,
-        3793805011386248,
-        4101658871922570,
-        3817992925005452,
-        4145638800188047,
-        3942232101814151,
-        4248987524464522,
-        3991705561661319,
-        4238004219346832,
-        3865266824793495,
-        4064278429368204,
-        3894953907126160,
-        4229201417465864,
-        3733338582744968,
-        4159920640163730,
-        3943331076778124,
-        3957642444494472,
-        3878461234222227,
-        4217101155761036,
-        4003797773647757,
-        3925756338776588,
-        3748731213314441,
-        4079656294439316,
-        3713548987475215,
-        4140122988447252,
-        3866364867108360,
-        4124748884541320,
-        3953225070608280,
-        3987330600596743,
-        3949928414781578,
-        4223688288042904,
-        3794902643916428,
-        4234707029775623,
-        3808099199418252,
-        4176420293902220,
-        3871860136411020,
-        4233590872020364,
-        3989505334159634,
-        4004889501456777,
-        3868562138398597,
-        4130235844514315,
-        3800402618662150,
-        4261082689913871,
-        3739935384076174,
-        3986199145152397,
-        3791606124393876,
-        4243496950524429,
-        3984009248895112,
-        4268795108327316,
-        3806999956420109,
-        4142344292597644,
-        3787207136718360,
-        4294080387144842,
-        3913638625540116,
-        4236896654674832,
-        3876263014896902,
-        4155540310399251,
-        3787207673848072,
-        4077485991055632,
-        3832287381487498,
-        3820205102420363,
-        3770717683177736,
-        4019185301275787,
-        3708052502218893,
-        4203925264465803,
-        3832282281213831,
-        4058767717891985,
-        3705853344162699,
-        4155531456193164,
-        3755328278464399,
-        4081849140576140,
-        3706952988026389,
-        4252290622728723,
-        3920239184904070,
-        4174223418130317,
-        3894954982118414,
-        4168726128426898,
-        3827889066540945,
-        4223706273218440,
-        3760825568133008,
-        4151126694625167,
-        3715748007313297,
-        4158829450035094,
-        3823493435948939,
-        4209402690631309,
-        3746531247792149,
-        3933418560641670,
-        3856469121088777,
-        4087369784856719,
-        3804799458877458,
-        4070891873861512,
-        3743232576778374,
-        3988392531266824,
-        3943325976297353,
-        4134646636674573,
-        3728940267798408,
-        3923554631564552,
-        3783912360339596,
-        4077472837336977,
-        3765220930289544,
-        4163214611644302,
-        3807001298403212,
-        3982926113803281,
-        3711350366148496,
-        4267682712472715,
-        3918043919744918,
-        3859786446829714,
-        3825685480226318,
-        3970829604683661,
-        3941129504396171,
-        4130232752471949,
-        3723442978057618,
-        3974105591370116,
-        3755327204687761,
-        4236910076428176,
-        3936727564353419,
-        4186316166987660,
-        3759724982763398,
-        4087370857860245,
-        3834486541444749,
-        4185213165698958,
-        3864172413386645,
-        4288570615108365,
-        3821293338951568,
-        3963140540535184,
-        3823487530700423,
-        4195120849944458,
-        3749829914921999,
-        4137928260272520,
-        3793805011386248,
-        4101658871922570,
-        3817992925020044,
-        4145638800162702,
-        3942232101814151,
-        4248987524464522,
-        3991705561661319,
-        4238004219346832,
-        3865266824740759,
-        4064278429368204,
-        3894953907126160,
-        4228101904396296,
-        3733338582744968,
-        4159920640163730,
-        3943331076515979,
-        3957642444472200,
-        3877361721545875,
-        4224797734534028,
-        4003797773647757,
-        3925756338776588,
-        3743233652816265,
-        4078556378323348,
-        3716847654741263,
-        4140122988412821,
-        3856469661965831,
-        4124748884541321,
-        3953225070608280,
-        3987330600599431,
-        3949928414773130,
-        4223688288042904,
-        3794902643965836,
-        4238005294388487,
-        3808099199418252,
-        4176420293902221,
-        3871860136411020,
-        4233590872014732,
-        3987306845939987,
-        4004889500801417,
-        3868562138398597,
-        4124738686800396,
-        3800402618137862,
-        4262182200886287,
-        3739935384076174,
-        3986199145152397,
-        3789406965478804,
-        4244597130881548,
-        3984009248764040,
-        4268795108327316,
-        3806999956225933,
-        4142344291811213,
-        3787207136325144,
-        4294080386227338,
-        3913638625476500,
-        4236896654655376,
-        3876263014765830,
-        4155540310392723,
-        3787207673192712,
-        4078585502290193,
-        3832287381487498,
-        3820205101765004,
-        3770717683122056,
-        4020285080028298,
-        3705853477259406,
-        4203925264465802,
-        3832282281213831,
-        4058767717891986,
-        3706952988828555,
-        4156630294504076,
-        3755328278429583,
-        4081849140576140,
-        3706952988032918,
-        4252290622750610,
-        3920239184904070,
-        4174223418130317,
-        3893855469442062,
-        4168726128426898,
-        3827889066540945,
-        4223706273218440,
-        3760825568133008,
-        4151126694625167,
-        3715748007313297,
-        4158829450035093,
-        3823493435948939,
-        4209402690107022,
-        3744332089008148,
-        3933418560510599,
-        3856469121105801,
-        4087369784332430,
-        3801500788465682,
-        4070891873730440,
-        3743232576782214,
-        3988392531263368,
-        3943325976297353,
-        4134646636674958,
-        3728940267798408,
-        3923554631171336,
-        3783912359684236,
-        4077472837336976,
-        3765220930289544,
-        4163214611644302,
-        3807001298403212,
-        3980727089105938,
-        3709151207102352,
-        4267682711948427,
-        3918043919744918,
-        3859786446436497,
-        3825685479833103,
-        3970829604683661,
-        3941129637696395,
-        4130232752471950,
-        3723442978094993,
-        3974105590976900,
-        3755327204687761,
-        4236910076428176,
-        3936727564353419,
-        4186316166987660,
-        3759724982763398,
-        4087370857906070,
-        3837784940537485,
-        4185213165698958,
-        3864172413386645,
-        4288570748670733,
-        3821293338951569,
-        3963140539748751,
-        3823487530307207,
-        4195120849944458,
-        3749829914984334,
-        4137928260141448,
-        3793805011386248,
-        4101658871922570,
-        3817992925020045,
-        4145638800162702,
-        3942232101814151,
-        4248987524464522,
-        3991705561661319,
-        4238004219346833,
-        3865266824740758,
-        4064278429368204,
-        3894953907126160,
-        4227002392244232,
-        3733338582744969,
-        4159920640163730,
-        3943331076571019,
-        3957642444472201,
-        3877361721021586,
-        4226996756085644,
-        4003797773647757,
-        3925756338831243,
-        3741034628118921,
-        4077456731429268,
-        3717947299538190,
-        4140122988412822,
-        3852071881793031,
-        4124748884541321,
-        3953225070608280,
-        3987330600599430,
-        3949928414773131,
-        4223688288042903,
-        3794902643965836,
-        4238005293339911,
-        3808099199418251,
-        4176420293902221,
-        3871860136411020,
-        4233590872014731,
-        3986207467350291,
-        4004889500670344,
-        3868562138398597,
-        4121440418779660,
-        3800402618006790,
-        4262182200886288,
-        3739935384076174,
-        3986199145152397,
-        3789406964823445,
-        4245697043589644,
-        3984009248702344,
-        4268795108327316,
-        3806999956225932,
-        4142344291811213,
-        3787207136313239,
-        4294080386096266,
-        3913638625476501,
-        4236896654655375,
-        3876263014760327,
-        4155540310392723,
-        3787207673184136,
-        4078585502302097,
-        3832287381487498,
-        3820205101633932,
-        3770717683122056,
-        4020285079372938,
-        3704753964845199,
-        4203925264465802,
-        3832282281213831,
-        4058767717891986,
-        3708052499800971,
-        4157729670472333,
-        3755328278429583,
-        4081849140576140,
-        3706952988032918,
-        4252290622750609,
-        3920239184904071,
-        4174223418130317,
-        3893855469179918,
-        4168726128426899,
-        3827889066540944,
-        4223706273218441,
-        3760825568133008,
-        4151126694625166,
-        3715748007313298,
-        4158829450035093,
-        3823493435948939,
-        4209402689975950,
-        3744332088352787,
-        3933418560487303,
-        3856469121105801,
-        4087369784201358,
-        3801500787679251,
-        4070891873697672,
-        3743232576782214,
-        3988392531263368,
-        3943325976297353,
-        4134646636674958,
-        3728940267798408,
-        3923554631221128,
-        3783912359553165,
-        4077472837336976,
-        3765220930289544,
-        4163214611644302,
-        3807001298403212,
-        3979627576822803,
-        3708051694557072,
-        4267682711817355,
-        3918043919744919,
-        3859786446471057,
-        3825685479882639,
-        3970829604683661,
-        3941129637434251,
-        4130232752471950,
-        3723442978094993,
-        3974105590988677,
-        3755327204687762,
-        4236910076428175,
-        3936727564353419,
-        4186316166987660,
-        3759724982763398,
-        4087370857906071,
-        3837784939751053,
-        4185213165698959,
-        3864172413386645,
-        4288570748408588,
-        3821293338951570,
-        3963140539486607,
-        3823487530368903,
-        4195120849944458,
-        3749829914984334,
-        4137928260124552,
-        3793805011386248,
-        4101658871922570,
-        3817992925020045,
-        4145638800162702,
-        3942232101814151,
-        4248987524464522,
-        3991705561661319,
-        4238004219346834,
-        3865266824740758,
-        4064278429368204,
-        3894953907126161,
-        4227002392182663,
-        3733338582744969,
-        4159920640163730,
-        3943331076571019,
-        3957642444472201,
-        3877361721081746,
-        4228096266795917,
-        4003797773647757,
-        3925756338831243,
-        3741034627332490,
-        4077456731167123,
-        3717947299013902,
-        4140122988412822,
-        3850972368723463,
-        4124748884541321,
-        3953225070608280,
-        3987330600599430,
-        3949928414773131,
-        4223688288042903,
-        3794902643965836,
-        4238005293077768,
-        3808099199418251,
-        4176420293902222,
-        3871860136411020,
-        4233590872014731,
-        3986207466694932,
-        4004889500647304,
-        3868562138398597,
-        4121440417862156,
-        3800402618023814,
-        4262182200868752,
-        3739935384076173,
-        3986199145152397,
-        3789406964875157,
-        4245697042803211,
-        3984009248702344,
-        4268795108327316,
-        3806999956225932,
-        4142344291811214,
-        3787207136313238,
-        4294080386105226,
-        3913638625476501,
-        4236896654655374,
-        3876263014760327,
-        4155540310392723,
-        3787207673184136,
-        4078585502302098,
-        3832287381487498,
-        3820205101612940,
-        3770717683122056,
-        4020285079372938,
-        3704753964714127,
-        4203925264465802,
-        3832282281213831,
-        4058767717891987,
-        3708052499669898,
-        4157729669948045,
-        3755328278429583,
-        4081849140576140,
-        3706952988032918,
-        4252290622750609,
-        3920239184904071,
-        4174223418130317,
-        3893855469240205,
-        4168726128464532,
-        3827889066540944,
-        4223706273218441,
-        3760825568133008,
-        4151126694625166,
-        3715748007332627,
-        4158829450035092,
-        3823493435948939,
-        4209402689945486,
-        3744332088410002,
-        3933418560487303,
-        3856469121105801,
-        4087369784164238,
-        3801500787417108,
-        4070891873697672,
-        3743232576782214,
-        3988392531263368,
-        3943325976297352,
-        4134646636674959,
-        3728940267798408,
-        3923554631221128,
-        3783912359526285,
-        4077472837336975,
-        3765220930289545,
-        4163214611644302,
-        3807001298403211,
-        3979627576691731,
-        3708051694294927,
-        4267682711797643,
-        3918043919744919,
-        3859786446471056,
-        3825685479882640,
-        3970829604683660,
-        3941129637396362,
-        4130232752471951,
-        3723442978094992,
-        3974105590988677,
-        3755327204687762,
-        4236910076428175,
-        3936727564353420,
-        4186316166987659,
-        3759724982763398,
-        4087370857906071,
-        3837784939619980,
-        4185213165698191,
-        3864172413386645,
-        4288570748370828,
-        3821293338951570,
-        3963140539481999,
-        3823487530368904,
-        4195120849944458,
-        3749829914984333,
-        4137928260124553,
-        3793805011386248,
-        4101658871912586,
-        3817992925020045,
-        4145638800162701,
-        3942232101814151,
-        4248987524464522,
-        3991705561661318,
-        4238004219346834,
-        3865266824740757,
-        4064278429368204,
-        3894953907126161,
-        4227002392182663,
-        3733338582744969,
-        4159920640163729,
-        3943331076571018,
-        3957642444472201,
-        3877361721081745,
-        4228096266664845,
-        4003797773647758,
-        3925756338831242,
-        3741034627268490,
-        4077456731209619,
-        3717947299004302,
-        4140122988412823,
-        3850972368330247,
-        4124748884541321,
-        3953225070608280,
-        3987330600599430,
-        3949928414773132,
-        4223688288042902,
-        3794902643965836,
-        4238005293088648,
-        3808099199418250,
-        4176420293902222,
-        3871860136411020,
-        4233590872014731,
-        3986207466651540,
-        4004889500647304,
-        3868562138398597,
-        4121440417600012,
-        3800402618023813,
-        4262182200868753,
-        3739935384076173,
-        3986199145152397,
-        3789406964875158,
-        4245697042672139,
-        3984009248702345,
-        4268795108386708,
-        3806999956225931,
-        4142344291811214,
-        3787207136313238,
-        4294080386105227,
-        3913638625476501,
-        4236896654655374,
-        3876263014760327,
-        4155540310392723,
-        3787207673184135,
-        4078585502302098,
-        3832287381487497,
-        3820205101612941,
-        3770717683122056,
-        4020285079355273,
-        3704753964777360,
-        4203925264465802,
-        3832282281213831,
-        4058767717891987,
-        3708052499660682,
-        4157729669971854,
-        3755328278429583,
-        4081849140576141,
-        3706952988032918,
-        4252290622750608,
-        3920239184904071,
-        4174223418130317,
-        3893855469240205,
-        4167627020800276,
-        3827888932548239,
-        4223706273214089,
-        3758626545461776,
-        4151126694625165,
-        3717947434421524,
-        4158829450035092,
-        3823493435948939,
-        4209402689945486,
-        3744332088410002,
-        3933418560487303,
-        3856469121105801,
-        4087369784164237,
-        3801500787474324,
-        4070891873697671,
-        3743232576782214,
-        3988392531263368,
-        3945524732021768,
-        4134646636674959,
-        3728940267736328,
-        3923554631221128,
-        3783912359526285,
-        4077472837336975,
-        3765220930289545,
-        4163214611644302,
-        3807001298403211,
-        3979627576754068,
-        3708051694354319,
-        4267682711797643,
-        3918043919744919,
-        3859786446471055,
-        3825685479882640,
-        3970829604683660,
-        3941129637396362,
-        4130232886985103,
-        3723442978094992,
-        3974105590988677,
-        3755327204687762,
-        4236910076428174,
-        3937827210615308,
-        4186316166987659,
-        3759724982763398,
-        4087370857906071,
-        3837784939626380,
-        4194009261866000,
-        3864172413386645,
-        4288570748370828,
-        3821293338986131,
-        3963140539481998,
-        3823487530368904,
-        4195120849944458,
-        3749829914984333,
-        4137928260124553,
-        3793805011386248,
-        4108255541516425,
-        3817992925020046,
-        4145638800162701,
-        3946630149636360,
-        4248987524464522,
-        3995003963496454,
-        4238004219346835,
-        3865266824740757,
-        4064278429368204,
-        3894953907126161,
-        4227002392182663,
-        3733338582744970,
-        4159920640163729,
-        3943331076571018,
-        3957642444472202,
-        3877361721081745,
-        4228096266665869,
-        4003797773647758,
-        3925756338831242,
-        3741034627268491,
-        4077456731209618,
-        3717947299004302,
-        4140122988412823,
-        3850972368273286,
-        4124748884541322,
-        3953225070668696,
-        3987330600599430,
-        3949928414773132,
-        4220389754533141,
-        3794902643965836,
-        4238005293088648,
-        3808099199418250,
-        4177519805664911,
-        3871860136735115,
-        4233590872014731,
-        3986207466651541,
-        4004889500647304,
-        3868562138398597,
-        4121440417546124,
-        3800402618023813,
-        4262182200868754,
-        3739935384076173,
-        3986199145152397,
-        3789406964875158,
-        4245697042644874,
-        3984009248702345,
-        4258899775842196,
-        3806999956225931,
-        4142344291811215,
-        3787207136313237,
-        4294080386105227,
-        3913638625476501,
-        4236896654655373,
-        3876263014760327,
-        4155540310392722,
-        3787207673184135,
-        4078585502302099,
-        3832287381487497,
-        3820205101612941,
-        3770717683122056,
-        4020285079355273,
-        3704753964777360,
-        4203925264465801,
-        3832282281213831,
-        4058767717891987,
-        3708052499660681,
-        4157729669971854,
-        3755328278429583,
-        4081849140576141,
-        3706952988032919,
-        4252290622750608,
-        3920239184904072,
-        4169825507600269,
-        3893855469240205,
-        4165429073252117,
-        3826788885622927,
-        4230303211122314,
-        3747631701158544,
-        4151126694625165,
-        3722346288074644,
-        4158829450035092,
-        3823493435948939,
-        4209402689945487,
-        3744332088410001,
-        3933418560487304,
-        3856469121105801,
-        4087369784164237,
-        3801500787474325,
-        4070891873697671,
-        3743232576782214,
-        3988392531263368,
-        3953220644949256,
-        4134646636674960,
-        3725641734032776,
-        3923554631221128,
-        3783912359526285,
-        4077472837336974,
-        3765220930289545,
-        4163214611644302,
-        3807001298403211,
-        3979627576754069,
-        3708051694354319,
-        4267682711797644,
-        3912546631931416,
-        3859786446471055,
-        3825685479882641,
-        3970829604683660,
-        3941129637396362,
-        4130233559646224,
-        3723442978094991,
-        3974105590988677,
-        3755327204687762,
-        4236910076428174,
-        3940026906664077,
-        4185216655682827,
-        3759724982763398,
-        4087370857906072,
-        3837784939626379,
-        4215999364922257,
-        3864172413386645,
-        4288570748370827,
-        3820194365671444,
-        3963140539481998,
-        3823487530368904,
-        4195120849944459,
-        3749829914984332,
-        4137928260124553,
-        3792705500346888,
-        4123647634495498,
-        3817992925020046,
-        4145638800162700,
-        3960923804467592,
-        4248987524464522,
-        4004898899941510,
-        4238004219346836,
-        3865266824740756,
-        4065377807294220,
-        3894953907126162,
-        4227002392182662,
-        3734438094769290,
-        4159920640163729,
-        3943331076571018,
-        3957642444472202,
-        3877361721081744,
-        4228096266665870,
-        4001598885585038,
-        3925756338831242,
-        3741034627268491,
-        4077456731209618,
-        3717947299004302,
-        4140122988412824,
-        3850972368273286,
-        4124748884541322,
-        3947727648451608,
-        3987330600599430,
-        3949928414773133,
-        4204996730025109,
-        3794902643965837,
-        4238005293088648,
-        3809198577467530,
-        4183017500249616,
-        3861964669579659,
-        4233590872014731,
-        3986207466651542,
-        4004889500647303,
-        3868562138398597,
-        4121440417546124,
-        3800402618023813,
-        4262182200868754,
-        3739935384076172,
-        3987298656773261,
-        3789406964875159,
-        4245697042644874,
-        3984009248702345,
-        4234711330711316,
-        3806999956225931,
-        4142344291811215,
-        3787207136313237,
-        4294080386105227,
-        3913638625476501,
-        4236896654655373,
-        3876263014760328,
-        4155540310392722,
-        3787207673184136,
-        4078585502302099,
-        3832287247629961,
-        3820205101612942,
-        3770717683122056,
-        4020285079355273,
-        3704753964777361,
-        4203925264465801,
-        3832282281213831,
-        4058767717939347,
-        3708052499660681,
-        4157729669971855,
-        3755328278429582,
-        4081849140576142,
-        3706952988032921,
-        4252290622750608,
-        3920239184904072,
-        4154432885614477,
-        3893855469240206,
-        4162132150684951,
-        3824588656112527,
-        4245695974665739,
-        3725642009537169,
-        4151126560509966,
-        3728944701592087,
-        4158829450035092,
-        3830090373852812,
-        4209402689945488,
-        3744332088410002,
-        3933418560487305,
-        3856469121105802,
-        4087369784164238,
-        3801500787474327,
-        4070891873697672,
-        3743232576782215,
-        3988392531263369,
-        3966413713100296,
-        4134646636674962,
-        3715745863437832,
-        3923554631221129,
-        3783912359526287,
-        4077472837336975,
-        3765220930289547,
-        4163214611644303,
-        3807001298403211,
-        3979627576754071,
-        3708051694354319,
-        4267682711797645,
-        3898253924226586,
-        3859786446471056,
-        3825685479882643,
-        3970829604743693,
-        3941129637396363,
-        4130234769440401,
-        3723442978094992,
-        3974105590988678,
-        3754227693381267,
-        4236910076392975,
-        3943326651080590,
-        4172022788910348,
-        3759724982758535,
-        4087370857906074,
-        3837784939626380,
-        4248984449776403,
-        3864172413386646,
-        4288570748370828,
-        3819095929489814,
-        3963140539481998,
-        3823487530368905,
-        4192921961615883,
-        3749829914984333,
-        4137928260124554,
-        3783909410077320,
-        4147835283232650,
-        3817992925020048,
-        4145638800162701,
-        3982914174386697,
-        4245689124772747,
-        4021390503368966,
-        4238004219362966,
-        3865266824740757,
-        4076372390370957,
-        3894953907126163,
-        4227002392182663,
-        3743234324499723,
-        4159920640220946,
-        3943331076571019,
-        3957642444472203,
-        3877361721081745,
-        4228096266665871,
-        3988405286985871,
-        3925756338831242,
-        3741034627268492,
-        4077456731209619,
-        3717947299004304,
-        4140122988412826,
-        3850972368273286,
-        4129146798667019,
-        3935633291865370,
-        3987330600599430,
-        3949928414773134,
-        4179708235084822,
-        3794902643965838,
-        4238005293088648,
-        3815794844680586,
-        4197311422598546,
-        3841074221281804,
-        4233590872014732,
-        3986207466651544,
-        4004889500647304,
-        3868562138528774,
-        4121440417546125,
-        3800402618023813,
-        4262182200868757,
-        3738835872390925,
-        3994994838529166,
-        3789406964875161,
-        4245697042644875,
-        3984009248702347,
-        4198428525586197,
-        3806999956225932,
-        4142344291811217,
-        3787207136313237,
-        4294080386105229,
-        3913638625476503,
-        4236896654655374,
-        3876263014760329,
-        4155540310392723,
-        3787207673184136,
-        4078585502302101,
-        3832286577984009,
-        3820205101612943,
-        3770717683122057,
-        4020285079355274,
-        3704753964777363,
-        4203925264465802,
-        3837779707097864,
-        4055469587412885,
-        3708052499660682,
-        4157729669971857,
-        3755328278429583,
-        4082948652461329,
-        3706952988032924,
-        4252290622750610,
-        3922438343042058,
-        4130244304693007,
-        3893855469240209,
-        4159935276485275,
-        3823487535314449,
-        4268785050774925,
-        3694856492935956,
-        4152225536708111,
-        3736643029259547,
-        4155530916524439,
-        3849881051131662,
-        4209402689945491,
-        3744332088410004,
-        3933418560487306,
-        3856469121105803,
-        4087369784164240,
-        3801500787474331,
-        4070891873697672,
-        3743232576782217,
-        3988392531263370,
-        3985103802519305,
-        4134646636674965,
-        3699253057031945,
-        3923554631221130,
-        3783912359526289,
-        4076373325915280,
-        3767419954070029,
-        4159916346561169,
-        3812498455976205,
-        3979627576754075,
-        3708051694354321,
-        4267682711797647,
-        3875165525890718,
-        3859786446471057,
-        3825685479882647,
-        3963133294537230,
-        3941129637396365,
-        4130236515843220,
-        3723442978094994,
-        3974105590988679,
-        3746531383174934,
-        4236909674919056,
-        3947726309646993,
-        4145635186437261,
-        3768520810491016,
-        4087370857906078,
-        3837784939626381,
-        4292964650515094,
-        3864172413580185,
-        4288570748370830,
-        3816898518551449,
-        3963140539482000,
-        3823487530368907,
-        4185225919713677,
-        3749829914984334,
-        4137928260124556,
-        3766317226787977,
-        4178619598689932,
-        3815794171168018,
-        4145638800101006,
-        4012601125438219,
-        4233595171888012,
-        4043379396368903,
-        4241303023861146,
-        3864167313187608,
-        4096162529861136,
-        3890556131203222,
-        4227002392182663,
-        3757528380935693,
-        4152224329752212,
-        3943331076571021,
-        3957642444482701,
-        3877361721081747,
-        4228096266665874,
-        3965316486521105,
-        3925756338831243,
-        3741034627268495,
-        4077456731209621,
-        3717947299004306,
-        4140122988452638,
-        3850972368273287,
-        4145639208842382,
-        3915842487840157,
-        3987330600581383,
-        3949928549294096,
-        4144524269319064,
-        3797101667743249,
-        4238005293088650,
-        3827887998812939,
-        4218202548669589,
-        3809188790530701,
-        4234690249934861,
-        3986207466651548,
-        4004889500647304,
-        3879557258214535,
-        4121440417546126,
-        3800402618023814,
-        4262182200868760,
-        3735537204862990,
-        4014785247110161,
-        3789406964875164,
-        4245697042644876,
-        3984009248702349,
-        4150051629033112,
-        3806999956225934,
-        4142344291811220,
-        3787207136313240,
-        4294080386105231,
-        3912539114298650,
-        4235797142983055,
-        3876263014760330,
-        4154440798956949,
-        3787207673184138,
-        4078585502302104,
-        3833385017181834,
-        3820205101612946,
-        3768518660844682,
-        4020285079355275,
-        3704753964777366,
-        4199527219594379,
-        3857570653074314,
-        4047774216861336,
-        3708052499660683,
-        4157729669971860,
-        3755328278493713,
-        4091744479931541,
-        3706952988089761,
-        4252290488747413,
-        3929035817428364,
-        4096160521381521,
-        3893855469240212,
-        4156639293048864,
-        3821286366017811,
-        4299570439580944,
-        3655275017137047,
-        4153323976297234,
-        3745441270945824,
-        4140138026496282,
-        3880666575990673,
-        4209402689945494,
-        3744332088410006,
-        3933418560487308,
-        3855369609801228,
-        4087369784164243,
-        3801500787474336,
-        4070891873697673,
-        3743232576779402,
-        3988392531315596,
-        4008191535665163,
-        4135746148700698,
-        3678361935417226,
-        3923554631221133,
-        3783912359526292,
-        4069775855723411,
-        3777315561865871,
-        4147822527631891,
-        3828990195325327,
-        3979627576754081,
-        3708051694354323,
-        4267682711797650,
-        3844380948551587,
-        3859786446471060,
-        3825685479882652,
-        3944442003581328,
-        3941129637396367,
-        4131338176395928,
-        3723442844366612,
-        3974105590988680,
-        3730039248775065,
-        4234709580149267,
-        3953225882363285,
-        4106053578124303,
-        3791609889090698,
-        4087370857948452,
-        3837784939626383,
-        4345740809534107,
-        3856475968762781,
-        4288570748370833,
-        3813601998376222,
-        3963140539482002,
-        3823487530368909,
-        4172032722325647,
-        3752028670838544,
-        4137928260124559,
-        3743227485095178,
-        4216000446649871,
-        3808098263352853,
-        4139041598344720,
-        4048885280080781,
-        4211606016875278,
-        4071964956351112,
-        4246801254792096,
-        3858669488710683,
-        4124748225109395,
-        3874064400636186,
-        4227002392182665,
-        3778419506745104,
-        4134633087950359,
-        3944430588584847,
-        3959841602872976,
-        3877361721081749,
-        4228096266665878,
-        3932332483535252,
-        3925756071020045,
-        3741034627268498,
-        4077456731209624,
-        3717947299004310,
-        4137924503771684,
-        3850972368273288,
-        4172027089187857,
-        3890554125414050,
-        3989529222625288,
-        3947730064482836,
-        4100544344617755,
-        3809196165494420,
-        4238005293088651,
-        3844378796672013,
-        4244591366966297,
-        3769606912078607,
-        4241286650971920,
-        3986207466651553,
-        4004889500647306,
-        3901547361008777,
-        4121440417546129,
-        3800402618023815,
-        4262182200868765,
-        3725641065570576,
-        4044470723208085,
-        3789406964875170,
-        4245697042644877,
-        3986208272616719,
-        4092878907237915,
-        3812497248017936,
-        4142344291829656,
-        3787207136273819,
-        4294080386105234,
-        3901544538823967,
-        4233597718515601,
-        3878462172768653,
-        4145644977646872,
-        3787207673178892,
-        4077485990713373,
-        3834483187944075,
-        3820205101612950,
-        3755324927765643,
-        4020285079355277,
-        3704753964777371,
-        4184134060606476,
-        3888356312151052,
-        4034581958997276,
-        3708052499660684,
-        4157729669971864,
-        3749830722189972,
-        4108236620753946,
-        3699256677752359,
-        4247891907331096,
-        3938932094871439,
-        4054380424848915,
-        3893855469240216,
-        4154443223762342,
-        3820184305564694,
-        4335853252045971,
-        3606897582271514,
-        4153322501343253,
-        3754239781067559,
-        4113750154277021,
-        3922447082385429,
-        4209402689945498,
-        3744332088410010,
-        3938916120460943,
-        3845474276994702,
-        4087369784164247,
-        3801500787474343,
-        4066493828564875,
-        3752028538598541,
-        3982895512537870,
-        4036776558383372,
-        4143443000889759,
-        3651973121314956,
-        3924654009013903,
-        3783912359526296,
-        4056581181940245,
-        3797106908791571,
-        4128032663916950,
-        3854277356477074,
-        3979627576754088,
-        3708051694354326,
-        4267682711797655,
-        3805900326295593,
-        3859786446559895,
-        3825685479893666,
-        3916955021994387,
-        3941129637396370,
-        4132440373688477,
-        3722342529267991,
-        3975205102744458,
-        3705850666805278,
-        4231409302400918,
-        3957626345974041,
-        4053278232538129,
-        3827892704177420,
-        4085172373136426,
-        3837784939626385,
-        4408412304505377,
-        3841082943337633,
-        4288570748370836,
-        3808106857467685,
-        3963140539482005,
-        3825686554539536,
-        4153342369058834,
-        3761923339503635,
-        4140127284431122,
-        3713540539155852,
-        4257778803987858,
-        3794905334269594,
-        4122548793511314,
-        4090666992600080,
-        4181920682597008,
-        4107147317402506,
-        4255598288779686,
-        3847673703703966,
-        4161030098705687,
-        3847677467810207,
-        4227002392123914,
-        3803708947107860,
-        4106047131999771,
-        3956524683551762,
-        3965339564975123,
-        3876262209405976,
-        4228096266665884,
-        3890552655831575,
-        3925755133461391,
-        3741034627268502,
-        4077456731209628,
-        3717947299004315,
-        4133527802059051,
-        3850972368273289,
-        4208310305354772,
-        3859768338804647,
-        3996125221140234,
-        3943333093549208,
-        4047768460718751,
-        3834484534998809,
-        4238005293088653,
-        3866366615799055,
-        4276477743139615,
-        3722328451969809,
-        4251181184239123,
-        3986207466651559,
-        4002690478241419,
-        3933433067928842,
-        4121440417546132,
-        3801501995816840,
-        4264381359269028,
-        3710247233659411,
-        4085150778188569,
-        3789406964928296,
-        4245697042644879,
-        3996104148717075,
-        4026910360593824,
-        3828988987367059,
-        4144543584568605,
-        3786107223041694,
-        4296279275921686,
-        3878455872839076,
-        4228099222949268,
-        3882860623637391,
-        4123655152200860,
-        3797103012932366,
-        4076386882917922,
-        3836680333332109,
-        3825702527626651,
-        3732235590036749,
-        4020285079355279,
-        3704753964777376,
-        4159944808462990,
-        3931236598871055,
-        4019191214355489,
-        3708052499660686,
-        4157729669971870,
-        3735537074439319,
-        4133524585900959,
-        3683864323677869,
-        4237995231298076,
-        3952127175371282,
-        4006003526722966,
-        3896054493013661,
-        4152247556997932,
-        3819081842327321,
-        4377633353952280,
-        3553022723091614,
-        4154420001014937,
-        3764138205208111,
-        4077466945450017,
-        3974122924601498,
-        4208303313108638,
-        3744332088410013,
-        3957607822851602,
-        3824583828565648,
-        4089568539882140,
-        3801500787474350,
-        4050001024517900,
-        3775117885502608,
-        3969702450154000,
-        4068659847418382,
-        4157737057194150,
-        3622285771936013,
-        3934548946114067,
-        3781713471590556,
-        4037888547103000,
-        3823495325090711,
-        4100546755285273,
-        3890559096642325,
-        3979627576754095,
-        3708051694354328,
-        4270981113372572,
-        3759723390818479,
-        3857586754050202,
-        3830083930893226,
-        3879572703930645,
-        3941129637651990,
-        4134642350781986,
-        3721241677167386,
-        3984001064432524,
-        3676164660652194,
-        4225909330308378,
-        3963126589385758,
-        3990607550344083,
-        3876269878209807,
-        4080775402463921,
-        3837784939626387,
-        4477680868850088,
-        3817993336255782,
-        4288570614258840,
-        3802612119081260,
-        3962041028315671,
-        3843278477391379,
-        4129154860044181,
-        3779513784256790,
-        4152222184179862,
-        3679455680661005,
-        4305054450504981,
-        3777314761197470,
-        4096160115330197,
-        4137946396951828,
-        4145638815160851,
-        4145627810552844,
-        4267694260303918,
-        3831180091860642,
-        4203908639022236,
-        3812494978570788,
-        4222604213098763,
-        3833396568068376,
-        4067565973659039,
-        3979613358580886,
-        3974136061960598,
-        3874062918895131,
-        4228096266665890,
-        3841076514644506,
-        3925753658900626,
-        3741034627280026,
-        4076357220165151,
-        3719046810757665,
-        4128032393893810,
-        3850972368273291,
-        4253389480063897,
-        3824584639639596,
-        4006019217405324,
-        3935638124603164,
-        3987296263598499,
-        3870768020125599,
-        4236905781909520,
-        3893851590149649,
-        4313861811407397,
-        3668452921570196,
-        4266572738512151,
-        3986207466698414,
-        3991695499326988,
-        3974114867346829,
-        4121440417546134,
-        3809198177441802,
-        4272078479893419,
-        3691554598167445,
-        4132427634107039,
-        3785009322905518,
-        4245697042644881,
-        4013696740429591,
-        3953245634553124,
-        3855375928450839,
-        4148942303740578,
-        3783907262097442,
-        4307273858867355,
-        3845472138812970,
-        4218202143738648,
-        3891657389190674,
-        4091770124364831,
-        3821291469073297,
-        4075288312255272,
-        3841076099322510,
-        3847692095122721,
-        3700350427458959,
-        4022483834811922,
-        3705853611172134,
-        4125859951278608,
-        3984012221281426,
-        4000502471439015,
-        3709151743623696,
-        4157729669972132,
-        3712447333401882,
-        4164309974575782,
-        3660775522295603,
-        4224799617597472,
-        3968621058927637,
-        3951029826741529,
-        3907049076221603,
-        4151151535816883,
-        3819078622151196,
-        4424910879517596,
-        3492550927969570,
-        4154417720361245,
-        3772937386025271,
-        4031288265928613,
-        4034594591010975,
-        4201707051400610,
-        3746530710434465,
-        3987294507040278,
-        3793798177877778,
-        4095065026900385,
-        3800401410370486,
-        4021413726520974,
-        3811401237198099,
-        3949912988567954,
-        4106040425894545,
-        4177528671375404,
-        3589299619107343,
-        3953239305803158,
-        3771818675261729,
-        4012598708150171,
-        3857580456608924,
-        4068663202533533,
-        3935636392696729,
-        3982926246780983,
-        3706952048852635,
-        4281975562231585,
-        3708049165375798,
-        3850988612638238,
-        3839980343340337,
-        3834493938165912,
-        3951024842925594,
-        4137944107807783,
-        3721239799692701,
-        4002692363514639,
-        3639881718819238,
-        4219309443672606,
-        3967527723822883,
-        3918041531411349,
-        3934542388063634,
-        4074180079493305,
-        3838884317669782,
-        4554646014196016,
-        3788306793362858,
-        4289669590719388,
-        3796018137502387,
-        3949946269993370,
-        3875163917579927,
-        4102768595947159,
-        3803700761643545,
-        4174212688447514,
-        3640972641175183,
-        4354528717231129,
-        3754227032508579,
-        4062074855623703,
-        4187424958514583,
-        4102760146000277,
-        4189605861579918,
-        4281989254821430,
-        3810288164808742,
-        4252284334562338,
-        3768516798569129,
-        4210509185292301,
-        3866382857736733,
-        4020289258773794,
-        4013696881190170,
-        3987330873892634,
-        3868564557285534,
-        4231394668767912,
-        3783904194454174,
-        3924652269796757,
-        3743233785671199,
-        4064262998713763,
-        3730041528314407,
-        4120338633168314,
-        3850972368250252,
-        4305065455711006,
-        3783903247855922,
-        4019211211289614,
-        3925744534792481,
-        3920226996318503,
-        3916946975422501,
-        4229209740007314,
-        3924634696599443,
-        4354544414427564,
-        3607980455359510,
-        4284162913125404,
-        3982909335910198,
-        3971904427521422,
-        4023592759393807,
-        4119241529086489,
-        3825689781393547,
-        4286372804370994,
-        3669563159094424,
-        4187400534024741,
-        3772915503583285,
-        4242398374403476,
-        4037886669819931,
-        3872983972570408,
-        3891657937051547,
-        4156639826100136,
-        3779507741026726,
-        4327064132182049,
-        3803692579806895,
-        4206105772705947,
-        3902653446303894,
-        4051089137462179,
-        3858673661569940,
-        4071990986641455,
-        3846571242591888,
-        3883974910733608,
-        3659669305683345,
-        4025781700441109,
-        3706953795330861,
-        4085178158283153,
-        4045583936189717,
-        3978515596030252,
-        3716847522595474,
-        4165426254118955,
-        3681660876359069,
-        4201692030102060,
-        3628891030151097,
-        4207205554470564,
-        3986214722416281,
-        3890558836925723,
-        3930138019424041,
-        4151155294567866,
-        3820174645036319,
-        4476586316982945,
-        3426581574446502,
-        4153315525426593,
-        3781736835146943,
-        3977413138968360,
-        4101663326662949,
-        4190713279790119,
-        3754226086884262,
-        4026876795354522,
-        3753116922277780,
-        4103859511799847,
-        3797103414324541,
-        3982930689394191,
-        3858679436211606,
-        3925725882861716,
-        4146719404905363,
-        4202818111999795,
-        3554114442892048,
-        3980725221119258,
-        3755327077470757,
-        3982910688468510,
-        3898262791718176,
-        4030183116492831,
-        3988409867230237,
-        3990623233187520,
-        3702553601392670,
-        4302865212956327,
-        3651977161464252,
-        3842190776882082,
-        3854275070340921,
-        3782818370807834,
-        3970815250720415,
-        4141246133269036,
-        3720137873719328,
-        4031279132504849,
-        3599200864299562,
-        4209410485151651,
-        3970829614936745,
-        3837779199126295,
-        4002710233607701,
-        4065386135658304,
-        3842182049213208,
-        4636008937224376,
-        3752023180441262,
-        4292967053564321,
-        3787225535059130,
-        3926856395655452,
-        3919143716583068,
-        4073084199357850,
-        3834484137577117,
-        4202800262219678,
-        3598091420698384,
-        4407301384360862,
-        3727841171327271,
-        4019193502632730,
-        4241301566326428,
-        4054384320960919,
-        4237981690551696,
-        4299583186875454,
-        3786097434175914,
-        4305057673435944,
-        3717941951060782,
-        4191816953370382,
-        3901568304616226,
-        3966415742295205,
-        4056575959426462,
-        4002724709080221,
-        3860866769505057,
-        4245687786990128,
-        3721234315731745,
-        3922450697845272,
-        3749831394013220,
-        4042273575658790,
-        3754229984193198,
-        4112645543400513,
-        3852071478405005,
-        4363338500731555,
-        3739923455144503,
-        4033502314017424,
-        3912552812751782,
-        3847660439204011,
-        3970822377371820,
-        4214916897036052,
-        3960914958272662,
-        4399624929478836,
-        3543109942113432,
-        4305051219575585,
-        3975213831141309,
-        3944416908277007,
-        4079667720814226,
-        4110446110429596,
-        3848778052196621,
-        4305065577881786,
-        3644273050789402,
-        4248970234880428,
-        3753125639606459,
-        4232502370114838,
-        4067574291304736,
-        3788324532118700,
-        3937835147255840,
-        4167636285996205,
-        3775107682823082,
-        4354550449627047,
-        3752017818541876,
-        4189611086726687,
-        3915848794846105,
-        4000512813951782,
-        3908150213012504,
-        4069793575046325,
-        3853165494835858,
-        3933451462700207,
-        3612391247965715,
-        4032377697907096,
-        3710253405267380,
-        4036799783631123,
-        4114851963663641,
-        3955429745602482,
-        3730040188748693,
-        4184117955592114,
-        3644277349287455,
-        4243471997528499,
-        3591509248041150,
-        4185213042179241,
-        4004908165706012,
-        3825689934423197,
-        3962022652471216,
-        4152258833251136,
-        3822369776764962,
-        4530460509006374,
-        3357313685646889,
-        4150014038538790,
-        3790536418355143,
-        3914742187028139,
-        4175329131688363,
-        4175321998277290,
-        3766318704538922,
-        4077454199684381,
-        3705838730604437,
-        4114852348473133,
-        3789408177598148,
-        3934552047355280,
-        3914753727722906,
-        3896041755363221,
-        4191796161860758,
-        4232505598873146,
-        3515630597182481,
-        4014807534589086,
-        3732238812304040,
-        3947724976168097,
-        3943343172945445,
-        3987305252114338,
-        4048879654329505,
-        4004917557796295,
-        3694856082178464,
-        4330351530401325,
-        3590407733238338,
-        3828994491830438,
-        3872968380592321,
-        3724546001856540,
-        3998301971212068,
-        4146747450027953,
-        3721234568217250,
-        4067562214191764,
-        3553022585596590,
-        4198411746436264,
-        3974131640137134,
-        3748720907774616,
-        4079673903214104,
-        4056592728563014,
-        3848777644682523,
-        4721769772152896,
-        3710242009118514,
-        4296263845189541,
-        3777333555074625,
-        3894970293815327,
-        3976317520377632,
-        4040101401840924,
-        3871864046144417,
-        4239084551472931,
-        3551911665076241,
-        4461173294158499,
-        3695958020311595,
-        3967515922139804,
-        4296277819590560,
-        4001610717452569,
-        4290755431554578,
-        4319376142054085,
-        3758607900093229,
-        4362228790123183,
-        3659670790331186,
-        4166527517332880,
-        3938953043055783,
-        3905945558178856,
-        4109350373746083,
-        4021417213368992,
-        3850969555684900,
-        4269876241033655,
-        3654166658540452,
-        3919149345568539,
-        3758628293653288,
-        4010388815996201,
-        3792711688186677,
-        4103853344395975,
-        3856468721052175,
-        4428208346821160,
-        3693744504828731,
-        4049991902736531,
-        3897162335890858,
-        3769596457644078,
-        4033494006167858,
-        4195126898054805,
-        4000493620611481,
-        4449103624996923,
-        3474940759504154,
-        4328138146628006,
-        3963120950687939,
-        3909232807376017,
-        4142339885694741,
-        4092855001534750,
-        3878462989982095,
-        4329256043618241,
-        3616783650662300,
-        4314937713418547,
-        3726739242471745,
-        4214909515733913,
-        4102759604752932,
-        3699267313067055,
-        3990609024311461,
-        4181931414862387,
-        3769607710207277,
-        4388633568141101,
-        3693746255421369,
-        4170916974576675,
-        3930143923320477,
-        3942240177089193,
-        3968621612035100,
-        4067596431755578,
-        3863058013527700,
-        3995022373612598,
-        3558516254437012,
-        4040072804216604,
-        3713553417726010,
-        3981824473168020,
-        4189617683101085,
-        3931244651720246,
-        3748729741690007,
-        4211605749825337,
-        3601396263814946,
-        4290749388613818,
-        3547530664337730,
-        4158822214679213,
-        4025800766338079,
-        3756423119234078,
-        4002702975625270,
-        4154461883430981,
-        3826763797531428,
-        4587633235650987,
-        3283647749942955,
-        4146712283215403,
-        3797137246612302,
-        3846573810904622,
-        4254492226023985,
-        4156632718490029,
-        3782808697353902,
-        4135728050797857,
-        3650864091361302,
-        4129143182896563,
-        3778414942597194,
-        3876277800273169,
-        3980723489142301,
-        3863059495503511,
-        4239071807591832,
-        4267690643754304,
-        3477146751341714,
-        4056586026538019,
-        3703653391520556,
-        3907041571249060,
-        3991722223011498,
-        3941129255243556,
-        4115946108149030,
-        4025809220475982,
-        3684959137055650,
-        4364434514697524,
-        3525539904215878,
-        3813598646390314,
-        3894960627987145,
-        3660776342808477,
-        4035684027656105,
-        4153348278414773,
-        3722330859799845,
-        4112641388507799,
-        3503545771879217,
-        4184114069922221,
-        3975234910386482,
-        3654165326064282,
-        4164334153821851,
-        4046700212099915,
-        3858671372250781,
-        4810829141440328,
-        3662963145177141,
-        4300659879876011,
-        3767441709176903,
-        3852089209653152,
-        4043386928297764,
-        4006019226651678,
-        3914741109935268,
-        4281966044317350,
-        3503532885936274,
-        4516144446886312,
-        3660776468368175,
-        3910340917594526,
-        4352353584089124,
-        3944439201388699,
-        4345728061464212,
-        4341368254574796,
-        3728919074057391,
-        4421598795455029,
-        3595902339636149,
-        4134640877180050,
-        3977437292729899,
-        3839978218183594,
-        4169821100500519,
-        4043408386627747,
-        3839972427452839,
-        4301761007774014,
-        3581601442948134,
-        3914748213228446,
-        3769624484984236,
-        3969708365571243,
-        3841088727870397,
-        4095061681869005,
-        3861965206760592,
-        4496376593183149,
-        3644267019367486,
-        4067580734516885,
-        3878473726537774,
-        3687134563659697,
-        4101663058360761,
-        4169839743456663,
-        4043370414787227,
-        4499681697662785,
-        3403473175967131,
-        4353423828107307,
-        3945530914486729,
-        3867451770926098,
-        4208310585065367,
-        4069767005196448,
-        3914744728967825,
-        4357844824170056,
-        3588194604427549,
-        4384203457880250,
-        3694855555240518,
-        4190719457368731,
-        4141243721126825,
-        3606911692956594,
-        4052178725560618,
-        4198425701201847,
-        3764107334807216,
-        4429313219157683,
-        3627778378948541,
-        4147824547479975,
-        3945538697509280,
-        3877370604284587,
-        4038988212399264,
-        4065399690986943,
-        3875149421126165,
-        4066488351910844,
-        3498044190748309,
-        4048867153587231,
-        3716853698619968,
-        3920252092676118,
-        4270980337563169,
-        3907059825880250,
-        3772916449986073,
-        4246790125190847,
-        3554116997220259,
-        4340225534257217,
-        3499154033861061,
-        4129132583729329,
-        4045593989429026,
-        3684957414744991,
-        4052179257190589,
-        4157764444976457,
-        3831157683818022,
-        4645905205094704,
-        3208882436566829,
-        4141211504505392,
-        3802638563110612,
-        3771808498970032,
-        4336953989067446,
-        4135744817707055,
-        3804795577218993,
-        4202797994540196,
-        3589292381958295,
-        4144533126163513,
-        3763024063607247,
-        3809207594255506,
-        4054389697345056,
-        3827878480299544,
-        4288546342229658,
-        4306174357474502,
-        3436463747765651,
-        4102762027602855,
-        3669570815120430,
-        3863059497228838,
-        4043399941785518,
-        3890555479903909,
-        4188509851409834,
-        4049999552125779,
-        3672862899848611,
-        4405114031496377,
-        3457373539785673,
-        3793804620221230,
-        3919152166941903,
-        3592608636856094,
-        4079662885038126,
-        4159949240888120,
-        3724526260357031,
-        4163217852133913,
-        3450770422885426,
-        4167617235803953,
-        3975238803225782,
-        3555211831798299,
-        4253392181980831,
-        4035708586662351,
-        3871863232049312,
-        4902087399503567,
-        3612385745959094,
-        4305055377560367,
-        3755351108327883,
-        3801511409616674,
-        4119252294498216,
-        3970837808007967,
-        3963115328949672,
-        4331444472579626,
-        3454054460688659,
-        4571115599351980,
-        3622296784063409,
-        3845469197044000,
-        4409529128388903,
-        3886168441739292,
-        4402899714236183,
-        4365559524437841,
-        3697030956068401,
-        4483167421126971,
-        3525537087216696,
-        4097256544670611,
-        4017021188118319,
-        3769613099850540,
-        4237988139951788,
-        4068698094769829,
-        3827875518895273,
-        4340242575452357,
-        3506837337924648,
-        3908147654717473,
-        3781720455985328,
-        3920232090297388,
-        3901559992413252,
-        4086270421864273,
-        3869660313071377,
-        4568942751445425,
-        3593689887798464,
-        4085169297468567,
-        3857586362364466,
-        3602473646026419,
-        4175329668299328,
-        4141254187668760,
-        4089545609497502,
-        4552458793453127,
-        3329806434432540,
-        4378709375106865,
-        3923543502731853,
-        3819073798665107,
-        4277579818926106,
-        4040082341351457,
-        3956523623045907,
-        4389732139343181,
-        3557406266239646,
-        4456767468527552,
-        3657474712392393,
-        4158832549042589,
-        4181926994711852,
-        3513456695042868,
-        4119245716251055,
-        4217119278970043,
-        3758606422405299,
-        4474390782205368,
-        3556313078292543,
-        4122532962778923,
-        3962033251499298,
-        3807003741514284,
-        4118150771305763,
-        4064302595932738,
-        3888340071785879,
-        4146750154140610,
-        3434273726131990,
-        4057661099911459,
-        3720154381905092,
-        3854281799497622,
-        4355641526515365,
-        3882875402562236,
-        3802600179418907,
-        4290770458967621,
-        3502439683852325,
-        4393000080304070,
-        3445280113418822,
-        4096144283547317,
-        4066486992321060,
-        3612392466801440,
-        4109351985670595,
-        4163266163995084,
-        3838849836552488,
-        4705276686034995,
-        3131917965455277,
-        4133511433973300,
-        3807040502067800,
-        3692645408435505,
-        4422714286469947,
-        4113757807687217,
-        3831179966331189,
-        4275365361810470,
-        3523322759999767,
-        4162121555421886,
-        3744335320822610,
-        3735540318075667,
-        4132453951403683,
-        3789399332734232,
-        4341319411488669,
-        4347956605815754,
-        3395780609840787,
-        4153335672263466,
-        3629990814536879,
-        3814679510653225,
-        4098376195049521,
-        3838882461109797,
-        4265471372353070,
-        4080787087497815,
-        3657467725105060,
-        4450191460195390,
-        3387008286186571,
-        3770711656253617,
-        3944443485697748,
-        3521142664062623,
-        4130238543489202,
-        4168749360703674,
-        3727820903975465,
-        4220391251046811,
-        3394696538746035,
-        4148921109994550,
-        3974143318392761,
-        3450761047304731,
-        4347947767885601,
-        4025816740894673,
-        3887253577970338,
-        4994445034452564,
-        3558509811726775,
-        4309450472329396,
-        3742160861502414,
-        3742137650382499,
-        4202814241437739,
-        3934557011692064,
-        4016986703318571,
-        4386420592805292,
-        3403476523551251,
-        4624987239665584,
-        3580518564613299,
-        3775100052441122,
-        4465605160798890,
-        3824599415379868,
-        4462270255783961,
-        4391949817294165,
-        3664043192102835,
-        4545835557902529,
-        3451873299520697,
-        4054374653760149,
-        4056605083113650,
-        3695949580458668,
-        4312752114427696,
-        4097286337664295,
-        3815778207553578,
-        4385320809982027,
-        3428774697624744,
-        3900447450229924,
-        3796015718677555,
-        3865258525057965,
-        3970827215367370,
-        4077479430032723,
-        3879554039984530,
-        4644807309979956,
-        3540913732842945,
-        4102757591853721,
-        3833400597394356,
-        3514514461552180,
-        4253394458573509,
-        4108270987760792,
-        4139019204742304,
-        4606335400478155,
-        3256139692635805,
-        4405094165167541,
-        3898257958615888,
-        3765198402220820,
-        4350147721494684,
-        4004900655976226,
-        4004899318324116,
-        4427117146872785,
-        3525518416292895,
-        4530430856060742,
-        3614596579578827,
-        4121448082315423,
-        4224809559594671,
-        3418902319194804,
-        4191810130338355,
-        4240211037467197,
-        3752005729809077,
-        4523865988717885,
-        3480449999036608,
-        4093942708714798,
-        3977428562166052,
-        3731139454429613,
-        4203910265105703,
-        4064305146592836,
-        3903729611483416,
-        4235807780563783,
-        3366105214611350,
-        4066454777800102,
-        3723455333494599,
-        3783913459676951,
-        4443601249957544,
-        3858690978982206,
-        3837780929857566,
-        4341347862248905,
-        3446364189493413,
-        4447973514995402,
-        3387008146203462,
-        4058757668287672,
-        4086280483454373,
-        3537628495209120,
-        4172022003329607,
-        4169867260292684,
-        3846542123373738,
-        4765747543992246,
-        3053853847973933,
-        4124711851682360,
-        3810343063483866,
-        3609084405345457,
-        4510673606865855,
-        4089572042585264,
-        3861961865083576,
-        4353430286826536,
-        3452954956919063,
-        4179709581896003,
-        3722348311327955,
-        3654176594459283,
-        4217115274835749,
-        3749820807365656,
-        4395191992113182,
-        4391937743194828,
-        3353997960157075,
-        4207207582978605,
-        3587112681461039,
-        3761901343086506,
-        4153352582400308,
-        3785010552884517,
-        4347930451041969,
-        4114873426057433,
-        3642072281664037,
-        4499666532358978,
-        3315543520566474,
-        3744319888836020,
-        3971934230100183,
-        3447477801969183,
-        4186311759817014,
-        4178648857667131,
-        3732214790655146,
-        4281962561859997,
-        3337523142847923,
-        4128025826449721,
-        3971948321932091,
-        3344111239031195,
-        4445801888149412,
-        4015925163562321,
-        3907041567749155,
-        5086802534790616,
-        3502434853845559,
-        4313845298531896,
-        3727871371353424,
-        3676166821250468,
-        4292973257750702,
-        3899375726872864,
-        4075255989587758,
-        4444695113434285,
-        3351798940306067,
-        4677759234002612,
-        3537641101839795,
-        3699233483524003,
-        4520581681318828,
-        3763030388627228,
-        4523839820456091,
-        4418340110150615,
-        3629955782029747,
-        4609603071825861,
-        3374911110765881,
-        4005995204579734,
-        4095089734916788,
-        3618987928443564,
-        4391914000934836,
-        4128073603683111,
-        3802581116017579,
-        4436995845449551,
-        3348513033676072,
-        3889448576641191,
-        3810311115325236,
-        3802588780684077,
-        4047790750624975,
-        4069788218133459,
-        3891646655804435,
-        4721771379880119,
-        3488137577494336,
-        4120345751889947,
-        3808115589100981,
-        3426555410902453,
-        4334757783337801,
-        4073088898552728,
-        4190691688762786,
-        4661311384782030,
-        3181373304600348,
-        4431478686530489,
-        3869674147658832,
-        3704726069965461,
-        4422715623538973,
-        3965321192132257,
-        4057672791415830,
-        4466701311482579,
-        3493630297648543,
-        4605193754828491,
-        3567320668427339,
-        4077466277254945,
-        4267692258433073,
-        3325447454581300,
-        4268772322239159,
-        4264402441809854,
-        3746504280142902,
-        4577738973043904,
-        3400188873007424,
-        4062053651331761,
-        3992823872701733,
-        3650877388876077,
-        4296266694061481,
-        4065407343098436,
-        3922417686064281,
-        4331462207793867,
-        3294638167945238,
-        4075248321208873,
-        3726756419301833,
-        3710246718797335,
-        4532660618721067,
-        3834506689357630,
-        3877359458240799,
-        4398522200816972,
-        3389189183244709,
-        4502946815206861,
-        3325437777929156,
-        4019172163728187,
-        4104974731264294,
-        3462864657441311,
-        4240189444647626,
-        4177567733738187,
-        3857532810729386,
-        4824019378300727,
-        2976889241989292,
-        4113713246004666,
-        3811446467295706,
-        3523324512955440,
-        4598632926737473,
-        4065386545656495,
-        3897141541518394,
-        4436992635370408,
-        3380388264407447,
-        4198396851300294,
-        3697063169341010,
-        3568414823807507,
-        4303975620999078,
-        3710242550170391,
-        4449064572606752,
-        4439217549281740,
-        3314414199118099,
-        4263278113771951,
-        3538736989984302,
-        3708023797978667,
-        4209428615072309,
-        3731138912963748,
-        4432588418375475,
-        4153357676779480,
-        3625577058028581,
-        4552439870708421,
-        3242979108707784,
-        3714629586535222,
-        3999425108458328,
-        3372713427854750,
-        4247882265455032,
-        4189647866258362,
-        3738807431892907,
-        4346832272945437,
-        3278150723431985,
-        4104931385169468,
-        3967554301953723,
-        3236362052954395,
-        4545855031144357,
-        4006033720185679,
-        3929028312217124,
-        5178060523107673,
-        3444160738231349,
-        4317140478757818,
-        3713581746724687,
-        3604698433586468,
-        4386430674073775,
-        3863095064381471,
-        4137922919583792,
-        4508467326157870,
-        3301220868557714,
-        4728332338908470,
-        3491465103920818,
-        3620068245374628,
-        4573359312538925,
-        3700361984202395,
-        4584310007324956,
-        4446929426131415,
-        3596967615017779,
-        4671171428013767,
-        3294650521083320,
-        3953217574408342,
-        4132474874698805,
-        3540926764407339,
-        4475473665124406,
-        4161059758739879,
-        3790483401760556,
-        4491969281189585,
-        3268251369465255,
-        3877350056944936,
-        3824606780277428,
-        3735521123754669,
-        4131351221038419,
-        4062097274407377,
-        3905938026444307,
-        4799834826666040,
-        3435361287796798,
-        4136834131469725,
-        3779532180010932,
-        3336397470952629,
-        4418320130964556,
-        4036807431672600,
-        4244563195645604,
-        4716287234606030,
-        3107706427930524,
-        4457863207762492,
-        3836692692712655,
-        3640955202695701,
-        4496383171166622,
-        3922443461578272,
-        4113744664910999,
-        4509584010844499,
-        3461742178873247,
-        4679956384767437,
-        3516746356348105,
-        4029086425552418,
-        4311674468637234,
-        3234191612830130,
-        4350132560257849,
-        4291892380773693,
-        3742102073669174,
-        4633810846014402,
-        3316629345788478,
-        4027965704779828,
-        4008219451541798,
-        3568416433891500,
-        4393021034786347,
-        4067609319404995,
-        3942205137793050,
-        4431514412444236,
-        3220972097630229,
-        4084041730268714,
-        3728958261785672,
-        3634380954400151,
-        4622819498588076,
-        3812521557075260,
-        3920236252940832,
-        4460094585502925,
-        3328715373414948,
-        4559019626653007,
-        3261668252050497,
-        3976287855718717,
-        4122569467446565,
-        3388100819411358,
-        4313854309493581,
-        4186367718811465,
-        3868523497954091,
-        4882291212478008,
-        2899924635611434,
-        4101614994481469,
-        3811450225262041,
-        3434266219375408,
-        4686592380302531,
-        4041201182683310,
-        3935619215834427,
-        4522754006776616,
-        3304523036619286,
-        4215984474727880,
-        3668479760906192,
-        3476055983126931,
-        4394134501521319,
-        3669564915171734,
-        4505136310180385,
-        4487596732647755,
-        3274830438078995,
-        4321547533340849,
-        3488162543556269,
-        3650847717856556,
-        4264405270203189,
-        3676167761021987,
-        4520544920330165,
-        4196240242316887,
-        3607982054198949,
-        4606312451987910,
-        3170414696586822,
-        3682739992281144,
-        4028015766748632,
-        3296849810285853,
-        4313850817342010,
-        4200646740369720,
-        3746499450540587,
-        4413900872675486,
-        3218778169405103,
-        4078538409005758,
-        3963160281975354,
-        3127513489074459,
-        4647007685242918,
-        3997241922392268,
-        3953213677025189,
-        5266019976148186,
-        3383687465010483,
-        4320435256199484,
-        3698192476250445,
-        3526633110111396,
-        4484286270732592,
-        3827913913255710,
-        4202788872442033,
-        4573338915898285,
-        3250642662329362,
-        4774507397041080,
-        3443090082484017,
-        3536505228625445,
-        4622838542700206,
-        3638793091011994,
-        4645879839777309,
-        4476618119391189,
-        3562879936116018,
-        4732739783808457,
-        3213290419379766,
-        3896042031812503,
-        4168760502722101,
-        3461766222567849,
-        4563431509518520,
-        4196245071138854,
-        3779484796347180,
-        4551340494743122,
-        3187989570774565,
-        3863052379644202,
-        3838902579185332,
-        3662956176728620,
-        4221508626607573,
-        4056605353674703,
-        3923527663400980,
-        4876798627344312,
-        3383684375378236,
-        4151123487793822,
-        3748749747403187,
-        3248438553734197,
-        4501882612284621,
-        3998327075361303,
-        4298434702397477,
-        4770163572540110,
-        3036238439905307,
-        4482048705345598,
-        3801512482684365,
-        3571687045460373,
-        4568951340991134,
-        3877367110159775,
-        4174214450437399,
-        4554665733331026,
-        3429853791531294,
-        4753619502685520,
-        3461774131713478,
-        3975208881231139,
-        4355656947014706,
-        3145134793810225,
-        4433691686921148,
-        4321581342993212,
-        3737699732846646,
-        4690981961784132,
-        3231970172461755,
-        3991678600492598,
-        4021416141344293,
-        3483756455389227,
-        4493073910001197,
-        4070910673121601,
-        3964191478559514,
-        4535964528994893,
-        3146206381207700,
-        4090635981593004,
-        3731160372442951,
-        3555216789075223,
-        4712978378192942,
-        3791635801809722,
-        3968610202733217,
-        4526064882220109,
-        3268241697409827,
-        4615092169532496,
-        3196799348368703,
-        3931204658540351,
-        4139064825956645,
-        3314436492747037,
-        4389718331419599,
-        4196266946945734,
-        3881713208172204,
-        4937264377161016,
-        2825158783660584,
-        4086218342161599,
-        3810354471469527,
-        3345208059751088,
-        4773452456195397,
-        4017016087883436,
-        3978494668095165,
-        4611813778455336,
-        3227558162723477,
-        4234671340954699,
-        3636598085761358,
-        3381498387233044,
-        4484293381650471,
-        3628887414259861,
-        4560108535864098,
-        4537075427379274,
-        3236346054187922,
-        4379816818298930,
-        3433190184572715,
-        3591472614216622,
-        4319381924940981,
-        3621196743035809,
-        4608501421760695,
-        4241321696630101,
-        3590386781671717,
-        4663483433539912,
-        3100049038892867,
-        3647551862881722,
-        4055507181715543,
-        3219886546478364,
-        4384217280998076,
-        4212744991890999,
-        3755290846467244,
-        4484268007026718,
-        3159405615247278,
-        4051046055169985,
-        3955467592764857,
-        3019764436297882,
-        4747060827320487,
-        3989549770313418,
-        3981796954126759,
-        5351780271191002,
-        3324313703024178,
-        4321531010254399,
-        3681703693886283,
-        3444169739860644,
-        4583241512712625,
-        3794931785254428,
-        4270953225572787,
-        4641508906173229,
-        3201163967466770,
-        4818483699960378,
-        3394715060916271,
-        3451842700117286,
-        4670118749474862,
-        3578323709187353,
-        4706350160339614,
-        4506306946606548,
-        3529891500144434,
-        4791009604326603,
-        3129731159809844,
-        3834468442574488,
-        4202847107358900,
-        3382605680335144,
-        4652488731060538,
-        4232529760816676,
-        3769585702430509,
-        4612910596810067,
-        3108827283187364,
-        3846555679087916,
-        3853198646528691,
-        3587092828774827,
-        4314964700622424,
-        4052213078525260,
-        3942216543550100,
-        4953762561847096,
-        3332007328479802,
-        4165412843724703,
-        3716867937385266,
-        3161579147881397,
-        4585445227429199,
-        3959846853136662,
-        4354505366360358,
-        4822940398584269,
-        2966969474873626,
-        4506234068710848,
-        3764133383487178,
-        3500219730489622,
-        4640419998794527,
-        3828992357682334,
-        4237982636236184,
-        4601946344724176,
-        3399065049904030,
-        4823984219544658,
-        3404602883561028,
-        3916933424485412,
-        4398540047719986,
-        3059376509411503,
-        4519449970664638,
-        4353469328337082,
-        3734396634954295,
-        4749252454832709,
-        3145111975486265,
-        3953192607167416,
-        4033513319387813,
-        3396897721673642,
-        4596425319575214,
-        4076411184311487,
-        3988376976668315,
-        4642613399841229,
-        3071440798609684,
-        4096130587071662,
-        3732262971472325,
-        3476052757574807,
-        4800938368235694,
-        3771849558171832,
-        4019183041432483,
-        4596433225055180,
-        3206668375296930,
-        4668965822980945,
-        3129731421169084,
-        3885021949472066,
-        4153361026993701,
-        3244070700572829,
-        4468880753749074,
-        4208364929769028,
-        3897102210081325,
-        4990038652544056,
-        2753691466330791,
-        4070821823928257,
-        3807059559941717,
-        3255050388105776,
-        4857014130898502,
-        3995030016076970,
-        4024668386541504,
-        4700873549609640,
-        3150593288434453,
-        4251159049577037,
-        3602517655665355,
-        3283642121844884,
-        4574452395604136,
-        3590408936341269,
-        4613981518224420,
-        4587653499389769,
-        3201160339266834,
-        4438085968645939,
-        3377118313699370,
-        3530998266991279,
-        4372159556292021,
-        3567325102066336,
-        4697557434425657,
-        4289701819913299,
-        3572791374926757,
-        4719554768853065,
-        3029683246719041,
-        3609065198598972,
-        4082998596420310,
-        3145122439881884,
-        4455683256150974,
-        4225942620560053,
-        3766281131300781,
-        4554635006767134,
-        3100032926609580,
-        4022454323792963,
-        3947774769205688,
-        2915313917880346,
-        4846014725681320,
-        3982957129731143,
-        4011479474158376,
-        5432043007701849,
-        3263840295061296,
-        4322626495611713,
-        3665214642955593,
-        3358407968553509,
-        4683296131447346,
-        3763049034400923,
-        4341316601696949,
-        4711878053528236,
-        3154983807225361,
-        4858062090455099,
-        3345240527458605,
-        3363881770550439,
-        4713000909607470,
-        3518953838728344,
-        4765721103098783,
-        4537095017014226,
-        3498002710018482,
-        4847080535544780,
-        3047271411605426,
-        3770695829818777,
-        4234734822826804,
-        3304544783685799,
-        4742645597923772,
-        4272112985246883,
-        3760785851575214,
-        4676679587783892,
-        3031863884375842,
-        3828959600990509,
-        3866395202113330,
-        3509030725607723,
-        4412818686537434,
-        4048920180654921,
-        3963104446823573,
-        5028527338614328,
-        3282529304446264,
-        4177503176399904,
-        3682787103849777,
-        3076918899108534,
-        4666808953273936,
-        3921366764736533,
-        4410576164278824,
-        4874617444434125,
-        2900998775896474,
-        4529319920186305,
-        3724555394990024,
-        3426553660305558,
-        4708590121452575,
-        3779518361750557,
-        4302850199313945,
-        4650326601569743,
-        3370475197052318,
-        4891050401127251,
-        3346332257605441,
-        3854259786617637,
-        4439224124907698,
-        2979115648409646,
-        4605208253883712,
-        4386456690959928,
-        3731093536930872,
-        4807522813139269,
-        3058253778248631,
-        3913607101952442,
-        4044510985672740,
-        3311138499192618,
-        4700876240252719,
-        4083011206867004,
-        4013662120491420,
-        4750361781922125,
-        2996675081531795,
-        4100525680791472,
-        3733365704588356,
-        3396888725681175,
-        4885599957219631,
-        3755361714937397,
-        4073054280535204,
-        4669000456665804,
-        3145094918835361,
-        4721739830321746,
-        3061563847861946,
-        3836640351235012,
-        4166557850489636,
-        3175903797043229,
-        4549142687182036,
-        4220462644025666,
-        3912491346077103,
-        5039514392912696,
-        2685522549273510,
-        4053226416657092,
-        3801565356723027,
-        3165992361781680,
-        4937277404673735,
-        3973044078357033,
-        4073040993632578,
-        4791032832129576,
-        3073628413883284,
-        4267646623850576,
-        3565138824641609,
-        3183587101243413,
-        4663512031623464,
-        3553029969657364,
-        4666755122781477,
-        4638231571138120,
-        3168173647339154,
-        4495255606971956,
-        3318847419308200,
-        3470523919765809,
-        4422738432429877,
-        3515652484221471,
-        4784414691746235,
-        4340280831972048,
-        3556295211112102,
-        4776725615531850,
-        2962615854948670,
-        3569479156644031,
-        4109390633452885,
-        3072557356147611,
-        4529348254035008,
-        4239139980793651,
-        3778371061848623,
-        4625002006114206,
-        3042859126747434,
-        3991663703247174,
-        3937882787911094,
-        2813062422194074,
-        4941670088765737,
-        3977464000645444,
-        4044460394724522,
-        5506808320029273,
-        3204466398463919,
-        4321522957713475,
-        3648725457676231,
-        3269347796187430,
-        4783351018355378,
-        3733365306671898,
-        4412779489186744,
-        4781147554775596,
-        3111002670108433,
-        4892143190853053,
-        3295765993738796,
-        3275920840719016,
-        4751485157053614,
-        3462882368541719,
-        4821793779278880,
-        4566783441445328,
-        3467213297040307,
-        4898753554076237,
-        2965911040417840,
-        3703624816135322,
-        4263324003149363,
-        3228682909767591,
-        4833901976021566,
-        4311696075197218,
-        3754184889626671,
-        4740448444015572,
-        2957099239991329,
-        3809164633593135,
-        3878492380287921,
-        3428769733009579,
-        4511772183687004,
-        4046726660063430,
-        3987290616413846,
-        5099993580105144,
-        3235250169316919,
-        4187394619775137,
-        3647606758424239,
-        2996656696322487,
-        4747073166966609,
-        3883986187833108,
-        4465547584525097,
-        4921896443379659,
-        2838326745758362,
-        4549107370864835,
-        3682778517192901,
-        3349589054976023,
-        4773461843051807,
-        3730044499774236,
-        4369916919471770,
-        4699806101476429,
-        3342984855697438,
-        4954818047433301,
-        3285862608263231,
-        3789387259580967,
-        4477709312926513,
-        2904352076717869,
-        4692066048468418,
-        4420543699166263,
-        3729989327814329,
-        4865793171183686,
-        2972494957896757,
-        3872922219065148,
-        4053309762788772,
-        3225379276318250,
-        4804227648778032,
-        4090710606963514,
-        4041146287308061,
-        4858110029129933,
-        2923008741470739,
-        4102721751255473,
-        3732269548666562,
-        3318824339370904,
-        4966963145144880,
-        3739973248850739,
-        4129124408544678,
-        4742667065293387,
-        3085720485236001,
-        4771215436865746,
-        2994495651702712,
-        3787159375325639,
-        4176456138971427,
-        3112134939631517,
-        4630504266067414,
-        4233659601343295,
-        3930079773632945,
-        5084592220594616,
-        2621751410029733,
-        4033432254434758,
-        3794971373310161,
-        3080232870078641,
-        5013142765631432,
-        3953257029543847,
-        4124712001258181,
-        4880092468279847,
-        2998862427976596,
-        4281935308824018,
-        3526660481858886,
-        3083532080248725,
-        4750372643994024,
-        3516750380252307,
-        4716230460497447,
-        4687709996778822,
-        3137385844318354,
-        4551325733408053,
-        3259477013027111,
-        3410049706364851,
-        4470018639335733,
-        3466178889238815,
-        4870172571394621,
-        4393058867024334,
-        3540898558794022,
-        4832796815971914,
-        2898846729232956,
-        3527694091302337,
-        4133583781447764,
-        3002191161058075,
-        4604112897502401,
-        4253436449870641,
-        3792659881172272,
-        4694269359353630,
-        2986784704164393,
-        3959773705160136,
-        3927990538181173,
-        2715208838407963,
-        5034027050660265,
-        3973070248838721,
-        4079640338415275,
-        5574976427848024,
-        3147291390511278,
-        4319319907925189,
-        3632236003830340,
-        3179188111800487,
-        4881206881352498,
-        3705880333631897,
-        4484242376283194,
-        4851516433039787,
-        3070319933395089,
-        4920727135634110,
-        3246291191452458,
-        3187960178801066,
-        4785571223771054,
-        3410109298889495,
-        4874568054269217,
-        4596471865614285,
-        3439722418683572,
-        4947128171679950,
-        2885650046116014,
-        3635454290561947,
-        4288614514370995,
-        3156119302035238,
-        4922959464688319,
-        4351279165147553,
-        3748683439174961,
-        4805316677526356,
-        2886732507637920,
-        3787170642940081,
-        3888390669162672,
-        3347409362739243,
-        4610725814398941,
-        4046732162465348,
-        4012576297631895,
-        5168161286319415,
-        3191269434722230,
-        4195087039894562,
-        3612426278781102,
-        2920792539785400,
-        4824038979731410,
-        3847705122295315,
-        4519419761185963,
-        4966976284720714,
-        2782251516560538,
-        4567795309653445,
-        3639902261723587,
-        3272624583602072,
-        4833935652095647,
-        3680570637404827,
-        4438083016777499,
-        4749285601252042,
-        3317693671684895,
-        5013088403773654,
-        3224293312813244,
-        3721216197398824,
-        4512895965800113,
-        2837284951678508,
-        4776725087839812,
-        4455729950564789,
-        3728885118566715,
-        4922963883120454,
-        2887835514561843,
-        3831137958767807,
-        4059909516649507,
-        3141819210524074,
-        4906479813717937,
-        4100608895835576,
-        4068630588342302,
-        4964758764185677,
-        2851541424403090,
-        4102718798332851,
-        3731173258265024,
-        3241859464295064,
-        5043928420383408,
-        3727883049080753,
-        4187393559416487,
-        4818532696783306,
-        3027445428784672,
-        4818492019761107,
-        2928526832691254,
-        3737678533502922,
-        4185254781738915,
-        3053863505878685,
-        4711865978908247,
-        4246856021789885,
-        3947668469362226,
-        5124172624093240,
-        2564577340159396,
-        4012538714671177,
-        3787277609834318,
-        2995573023828018,
-        5082411190778057,
-        3934569492096166,
-        4177482520249288,
-        4966953080912294,
-        2925195819086996,
-        4295124347689812,
-        3485983115558596,
-        2984576570488598,
-        4833934855305896,
-        3483769191250579,
-        4763507043262376,
-        4737188288070724,
-        3110996221895442,
-        4605196836326454,
-        3199007094856229,
-        3350675138547253,
-        4514000445313716,
-        3418904048945182,
-        4953731695698751,
-        4445836767727819,
-        3525501772127399,
-        4886668858676555,
-        2839475246981946,
-        3484809648419652,
-        4155577771707346,
-        2935123500589723,
-        4677778028948803,
-        4266633138622127,
-        3808048346210354,
-        4762437334789790,
-        2934008816071464,
-        3926784463618635,
-        3916998508257075,
-        2623952189646491,
-        5120886722458154,
-        3970875385807679,
-        4115919659384877,
-        5636547599724502,
-        3092315271465390,
-        4314917969099079,
-        3615746281418050,
-        3087929049741352,
-        4975764343290803,
-        3681693895212953,
-        4555705665639740,
-        4920785799545130,
-        3032935731302929,
-        4944913302076991,
-        3199015277810729,
-        3102198539876651,
-        4813060354677677,
-        3361734141137430,
-        4924044196767266,
-        4626160021347659,
-        3413331051954613,
-        4988905987690319,
-        2807587806372268,
-        3566184387316508,
-        4309506978819634,
-        3086854228792998,
-        5010917575420737,
-        4391961632376864,
-        3745381011978802,
-        4869085264667220,
-        2820763552967071,
-        3764077408963635,
-        3897189446409646,
-        3266048991944620,
-        4710778956476510,
-        4047836773579585,
-        4040060867625624,
-        5230831568219191,
-        3150587100531125,
-        4200580839149475,
-        3576146152899244,
-        2850425940862906,
-        4895507502268754,
-        3812523568254099,
-        4571093048415661,
-        5008757590916296,
-        2731673845237274,
-        4583184981862982,
-        3595926360277696,
-        3195660246183705,
-        4888911902738335,
-        3631096908990874,
-        4505149870497820,
-        4799864612393416,
-        3294601376579104,
-        5065861470017367,
-        3162724016970170,
-        3651945623326762,
-        4544784083659312,
-        2777914273553708,
-        4858085726021318,
-        4492015713460019,
-        3729980066661309,
-        4976836194129478,
-        2806474337281458,
-        3788254320798273,
-        4065409758882466,
-        3061557545002282,
-        5006532954878002,
-        4111606696335542,
-        4097214669177759,
-        5068108829747148,
-        2783372507607826,
-        4101616467868852,
-        3727878078825662,
-        3167093746430489,
-        5114296759679921,
-        3717991469782064,
-        4247861733281705,
-        4893298682165576,
-        2971369395326752,
-        4861370555883090,
-        2864756902324532,
-        3688197825504588,
-        4190754889361058,
-        2999989849939357,
-        4791028802186969,
-        4261151685297210,
-        3966356945023796,
-        5159355115036215,
-        2512900693816995,
-        3991645443211851,
-        3778483931815628,
-        2916410601105203,
-        5146182325696969,
-        3919180489400612,
-        4232452196320586,
-        5050515158137126,
-        2855927256446228,
-        4307214143232086,
-        3444206371586113,
-        2885621328639511,
-        4911999642303272,
-        3452987025373330,
-        4806385847558441,
-        4783368044085954,
-        3086805756683795,
-        4654670160775863,
-        3138537042205348,
-        3293499862158519,
-        4553584204649779,
-        3374927608924062,
-        5031793529906113,
-        4500813691424585,
-        3512304008716201,
-        4938342146298827,
-        2785601054172344,
-        3440825961951302,
-        4176472384425808,
-        2872453886239259,
-        4751443294350788,
-        4280929070565678,
-        3824536591311796,
-        4827306775080478,
-        2884531328382119,
-        3893795624599117,
-        3904906563921074,
-        2539292475909660,
-        5201149458182826,
-        3969779900186557,
-        4154398003347887,
-        5688223166557781,
-        3039538175413038,
-        4309416518513993,
-        3600355667849407,
-        2996670121375529,
-        5065923892542642,
-        3660805723110680,
-        4626069442975294,
-        4987856142401576,
-        2999949575590802,
-        4961403289647168,
-        3152838607230247,
-        3017536412055597,
-        4835051792966061,
-        3316657249571094,
-        4968022915082147,
-        4653649019345480,
-        3390238354064695,
-        5026286025362639,
-        2733923344441899,
-        3495814972049949,
-        4327100774167473,
-        3021987067450790,
-        5095577419312066,
-        4432643965126303,
-        3744277607907124,
-        4931754339918164,
-        2760291887606430,
-        3739884931663796,
-        3904888712029101,
-        3185788132515629,
-        4807533831450975,
-        4051140139513791,
-        4068644949247001,
-        5288004291717942,
-        3113203301092277,
-        4202776103520676,
-        3539865758581931,
-        2788855166133948,
-        4962577843814994,
-        3780640414616338,
-        4619468337501998,
-        5045041204492998,
-        2687693243418522,
-        4596375764903495,
-        3551950324220862,
-        3119795285782170,
-        4938390729066910,
-        3582722692073754,
-        4572216723955869,
-        4848244331581510,
-        3274807884661280,
-        5113137112077783,
-        3101154452560568,
-        3581575671582507,
-        4573373666504239,
-        2727339151055788,
-        4937247474771911,
-        4528301341875377,
-        3732174526252607,
-        5028509481489734,
-        2728411426186928,
-        3746470462629827,
-        4068710843511329,
-        2984594548319403,
-        5102188183220403,
-        4123703874245300,
-        4126898395727648,
-        5167061116708683,
-        2718501991216018,
-        4097215602521270,
-        3724582765037500,
-        3096725940466073,
-        5178068028816561,
-        3711398156799790,
-        4307230529343658,
-        4966965155657798,
-        2919691408117921,
-        4899851179580498,
-        2803185860733491,
-        3639816897438543,
-        4194055705423649,
-        2953812640652446,
-        4867992736165850,
-        4276546457778616,
-        3985045823207735,
-        5187940804516790,
-        2468920360302755,
-        3969652928560205,
-        3768590473734089,
-        2841646090151605,
-        5201157501549385,
-        3904890729635107,
-        4288521383888589,
-        5130778565998757,
-        2789957094077844,
-        4316005537977687,
-        3401329981637055,
-        2791063998690712,
-        4984567004986279,
-        3425502991464082,
-        4844867007603499,
-        4828448154255808,
-        3068112849611411,
-        4700844949948727,
-        3079166500920227,
-        3237424097135417,
-        4588769917212594,
-        3336448458343966,
-        5105457585513666,
-        4554690834927046,
-        3500205756670762,
-        4986716764557899,
-        2737224150804150,
-        3396842409700809,
-        4194068327912142,
-        2816381072826652,
-        4822909670321861,
-        4294124953878956,
-        3842124481996470,
-        4888877680094621,
-        2838352106878503,
-        3860807053752784,
-        3891714839391024,
-        2464528232080797,
-        5273715880555434,
-        3970883169123259,
-        4193975858676656,
-        5730003262696403,
-        2990059613981742,
-        4302815556170058,
-        3584964651365565,
-        2906510838462123,
-        5150585883262258,
-        3642116305697303,
-        4694234599315264,
-        5052727327391655,
-        2972460977755666,
-        4972396255948352,
-        3108860825425574,
-        2937272598787887,
-        4850446161619756,
-        3278177158942742,
-        5006504477518116,
-        4680038237280070,
-        3370444325144889,
-        5057069395659215,
-        2665756305908521,
-        3426545202497822,
-        4341396034501551,
-        2963716572828967,
-        5175839350516931,
-        4472226785985821,
-        3745373227091126,
-        4992224525869139,
-        2707516669029278,
-        3715692588450486,
-        3910388820044204,
-        3106626918669998,
-        4902089816994272,
-        4055542748378172,
-        4098328676451866,
-        5338580079405493,
-        3081316925181621,
-        4202772747158309,
-        3504684741281449,
-        2733881594864830,
-        5024150895395793,
-        3749856638257554,
-        4665644871244080,
-        5075827125450820,
-        2650309576886682,
-        4606268415713480,
-        3507974153815227,
-        3045029970832923,
-        4981272485497758,
-        3535447852173338,
-        4637084687982878,
-        4896623916420803,
-        3258312927495841,
-        5151617063506775,
-        3041783911013302,
-        3510106476383789,
-        4597565202707374,
-        2686659498727852,
-        5012011579271240,
-        4564586701855279,
-        3735468765776194,
-        5076884368053189,
-        2655845938489135,
-        3705786384393541,
-        4068713259170336,
-        2912029329187756,
-        5193445632962867,
-        4136900295216306,
-        4155483013040802,
-        5261615356634697,
-        2659129032570001,
-        4091715493981367,
-        3720187805272761,
-        3030756314837146,
-        5234142984732209,
-        3707003464288557,
-        4367698836902316,
-        5039532117129156,
-        2870212309684641,
-        4933934024939985,
-        2743813573700402,
-        3592535749173457,
-        4195157363882272,
-        2914232232434462,
-        4941658269085914,
-        4289741535783862,
-        4003735238131641,
-        5209929423968181,
-        2432636473440931,
-        3947660816430542,
-        3757596967154630,
-        2773478648571319,
-        5248436364049737,
-        3894998747945122,
-        4344590705280976,
-        5204445037787172,
-        2728384843740820,
-        4323697689268697,
-        3357353811362620,
-        2699805337318681,
-        5051636943355047,
-        3402416869585809,
-        4877851011900844,
-        4870229594931262,
-        3053817988788372,
-        4742622095132471,
-        3021994714193057,
-        3185746646665531,
-        4617358559746993,
-        3301267439731998,
-        5172524973614532,
-        4607468466539715,
-        3489207016253228,
-        5031793115975882,
-        2695443779807413,
-        3351759613995723,
-        4209464979576651,
-        2765805683073052,
-        4891077645233989,
-        4307320434538538,
-        3859712640854712,
-        4947150049963165,
-        2797670443382694,
-        3828918531274066,
-        3878522577859502,
-        2398559812445342,
-        5337486477817002,
-        3973085547034425,
-        4233553982309682,
-        5761887887878097,
-        2946078476209710,
-        4295115484720331,
-        3570672743725755,
-        2819650090169773,
-        5228651072126513,
-        3628924043638295,
-        4759101623163074,
-        5113200331390630,
-        2949370560518546,
-        4976792689220033,
-        3067081663830052,
-        2861406831638064,
-        4859243326160427,
-        3245194357886614,
-        5038389372578725,
-        4704228163261379,
-        3353948965195451,
-        5080156452734287,
-        2601986776622120,
-        3358375212615711,
-        4350193602479918,
-        2910943501865895,
-        5250603991625028,
-        4510709826782108,
-        3748668137835193,
-        5048296530829138,
-        2661338117303582,
-        3690401136131511,
-        3913690039021610,
-        3030764104965679,
-        4993347401478880,
-        4061044465954746,
-        4129111781066779,
-        5382558931150899,
-        3054928107409973,
-        4200570770062117,
-        3470602967042215,
-        2689902736827072,
-        5078027499406801,
-        3723470773929873,
-        4706324383456049,
-        5101115488138306,
-        2621721868897435,
-        4613962177223241,
-        3463997848929849,
-        2973563190504860,
-        5016457660272285,
-        3491471546894106,
-        4699753896927647,
-        4941704831896769,
-        3245116639300770,
-        5183500213211095,
-        2983512478178485,
-        3439736792419631,
-        4617358558050861,
-        2656974425282093,
-        5081278393674057,
-        4600871927355309,
-        3739862650883140,
-        5120861476147780,
-        2587678094387374,
-        3665102574330439,
-        4067616028852895,
-        2846061179429549,
-        5277006769484211,
-        4151195959248304,
-        4182968521117475,
-        5349572660487624,
-        2604153851737362,
-        4084016496403384,
-        3715792711159351,
-        2970284246953883,
-        5281422115667888,
-        3705906769658156,
-        4428167412503213,
-        5108800275019458,
-        2826230903477026,
-        4962519311898320,
-        2689938710195377,
-        3548553538182740,
-        4192960353371294,
-        2883447648540959,
-        5010926023537115,
-        4304035723024564,
-        4021325678168251,
-        5225321376043060,
-        2405148544993315,
-        3924569460977104,
-        3746602923705412,
-        2713007787992121,
-        5285819755855945,
-        3886206143533985,
-        4399560917305683,
-        5273713328584483,
-        2673409528559381,
-        4329190951521753,
-        3314477152584890,
-        2615143879537818,
-        5109910788439590,
-        3382628879937553,
-        4904238348691885,
-        4907612854746684,
-        3043921442913172,
-        4780001461847351,
-        2965922170264992,
-        3137367999252285,
-        4641549021552816,
-        3271583710561054,
-        5232995828295365,
-        4660245963672385,
-        3481506944674733,
-        5072471554969289,
-        2662459233266868,
-        3308876109719502,
-        4221563096095817,
-        2721827228475037,
-        4955947353436230,
-        4319415866567209,
-        3879500091403962,
-        4999924995648540,
-        2762486069197222,
-        3797030411317203,
-        3865329913675565,
-        2344685751624607,
-        5392461250229674,
-        3977486813721015,
-        4274231617308468,
-        5781678153326542,
-        2906495250468783,
-        4285216389883852,
-        3558579456688952,
-        2736088010454319,
-        5299019813420849,
-        3619030182113303,
-        4819571002628548,
-        5170374800244133,
-        2932877078699795,
-        4973493078747073,
-        3029700280179235,
-        2792138268079410,
-        4860343775619754,
-        3218808223681558,
-        5062577954287398,
-        4726218931638080,
-        3341851785844029,
-        5096646976650830,
-        2545913559901607,
-        3292404245727008,
-        4354592855644973,
-        2865866609119912,
-        5318771830877765,
-        4546993843929499,
-        3755261583331643,
-        5102169780575696,
-        2622855878143773,
-        3664010574706617,
-        3914792100394792,
-        2958199825751345,
-        5078008184107872,
-        4068744535697977,
-        4160994665482780,
-        5417741823698482,
-        3035136224794550,
-        4196170038276390,
-        3437620301515558,
-        2655819483045699,
-        5123108010133584,
-        3699283932726673,
-        4742606251548211,
-        5120906158206528,
-        2603029630948124,
-        4617258294874441,
-        3421120787105591,
-        2905394944535837,
-        5045045765018269,
-        3450793507931674,
-        4759124704813727,
-        4985685967047358,
-        3235219154294052,
-        5205488295004759,
-        2928539445747251,
-        3370466754038832,
-        4632753866883883,
-        2639383576825390,
-        5142848894724682,
-        4634957860902059,
-        3745356315922375,
-        5160440537468995,
-        2527206562720174,
-        3627717567323977,
-        4064319775280286,
-        2786689964827055,
-        5353971104019123,
-        4165491489193647,
-        4209354785870884,
-        5428734005142726,
-        2556875252037138,
-        4074118609787449,
-        3709198459572789,
-        2916409248443932,
-        5318805641560752,
-        3708108073039275,
-        4485337721263022,
-        5174770031851072,
-        2787746920797474,
-        4984507797393999,
-        2640461758852657,
-        3505670972775254,
-        4189663562666781,
-        2862558266119328,
-        5074696353673947,
-        4317229862026931,
-        4038916654945597,
-        5231917503528627,
-        2388655464255651,
-        3903677665518929,
-        3734508966239169,
-        2661332751475387,
-        5313307811186120,
-        3881811182849185,
-        4454531263286101,
-        5334185660053153,
-        2625031282882709,
-        4331386215499994,
-        3271600224978616,
-        2535979845153691,
-        5160488320171941,
-        3367238533753745,
-        4924029152325806,
-        4941697579547705,
-        3039522589398037,
-        4810784027099831,
-        2913148026871455,
-        3094487043933375,
-        4659142413330479,
-        3248496514023583,
-        5283571480586438,
-        4709724791441854,
-        3474906384724143,
-        5108752215624904,
-        2637170730726067,
-        3267092519461968,
-        4231461920924102,
-        2686644463983902,
-        5015319637324102,
-        4330411384443943,
-        3898188432716605,
-        5046103005391644,
-        2732799252760103,
-        3767341717006677,
-        3853236224249899,
-        2302906049749408,
-        5435341662648234,
-        3981887543536438,
-        4313810143070390,
-        5788274279236300,
-        2872409716822576,
-        4274218185941581,
-        3547585010061622,
-        2656923976856624,
-        5361692107145392,
-        3612434452686102,
-        4875642737843013,
-        5222051576478883,
-        2922980800735892,
-        4962497560453185,
-        2996716539993250,
-        2728367262135220,
-        4854847023067945,
-        3199018756327446,
-        5079070491211558,
-        4746010408192318,
-        3331953898184127,
-        5105441456041805,
-        2497536521529127,
-        3229731947414945,
-        4354593928478251,
-        2829585272262825,
-        5380342868537157,
-        4579979191844634,
-        3762954808760381,
-        5150545471921230,
-        2595368486433565,
-        3638719927431482,
-        3914794515922727,
-        2891132835978419,
-        5156072165012575,
-        4076444202656695,
-        4192877549767708,
-        5444128891396785,
-        3020841900319287,
-        4189570685756582,
-        3406836256198180,
-        2633830453991366,
-        5160492073290702,
-        3679494735249937,
-        4771192208810548,
-        5133000112529982,
-        2593133620241309,
-        4617256280294601,
-        3380442479708341,
-        2841624744815646,
-        5063738264984220,
-        3412314357613722,
-        4814097868448544,
-        5025268921206972,
-        3228620338389285,
-        5219780197793750,
-        2876864679501746,
-        3303395872737970,
-        4642651483361194,
-        2634986465242927,
-        5197822862355403,
-        4667944148472234,
-        3751949895111754,
-        5194522443042242,
-        2475530855377710,
-        3592531851877195,
-        4058824095799197,
-        2736114574417968,
-        5422139479356339,
-        4181985773827757,
-        4234642075736613,
-        5500199170532292,
-        2516193453275026,
-        4062021968351162,
-        3702603939288755,
-        2871330208476317,
-        5345194185131823,
-        3712507862803370,
-        4541408786568496,
-        5236341741778238,
-        2754760630212515,
-        4999899481295693,
-        2596481962602545,
-        3467186990487512,
-        4183067968906268,
-        2850464573934241,
-        5131869882086490,
-        4329323952924593,
-        4054309145339711,
-        5230817318696625,
-        2382057853825572,
-        3882786272713298,
-        3722414472294719,
-        2618453539283006,
-        5328701506654663,
-        3879614976853024,
-        4506203610860759,
-        5388060921492896,
-        2584349349902870,
-        4331382724526938,
-        3230921917712566,
-        2465612037616284,
-        5202269892706724,
-        3357345343055121,
-        4936123777482799,
-        4971383989008695,
-        3041720940663318,
-        4836069570690743,
-        2863672149532575,
-        3057103780706369,
-        4670138601256493,
-        3230906472709279,
-        5324252064705222,
-        4758103838885820,
-        3471604627961393,
-        5139535452096967,
-        2621777429924275,
-        3226408843223122,
-        4238061942433988,
-        2659158146275871,
-        5070294142743238,
-        4340306720125478,
-        3917976822265919,
-        5086783591082395,
-        2710808749279911,
-        3740952228405590,
-        3841141863868201,
-        2274320084360609,
-        5467227226962601,
-        3989586539799221,
-        4353388802788023,
-        5784975071666377,
-        2844921118594481,
-        4263220250434637,
-        3538789184039988,
-        2583257635091250,
-        5413369284330031,
-        3611335878872087,
-        4925117939768647,
-        5267131282553762,
-        2919681726762516,
-        4946005022341312,
-        2968130443534241,
-        2673392483037622,
-        4842753068095528,
-        3186925467451543,
-        5086767203814695,
-        4761403704017212,
-        3327553836968642,
-        5105440379667788,
-        2457955173132838,
-        3171457829700770,
-        4349097175527337,
-        2801000113753515,
-        5432018703544517,
-        4610765382024345,
-        3772847325880383,
-        5193423739083340,
-        2577776296330398,
-        3614529194437051,
-        3912597773977637,
-        2829563403819957,
-        5227539209975134,
-        4086342221650358,
-        4223661056380445,
-        5460620622617391,
-        3014244157111224,
-        4179673335485607,
-        3379350343111203,
-        2623935918752968,
-        5187980665885005,
-        3663003938307601,
-        4794281144543541,
-        5136298108173372,
-        2593132946818462,
-        4615055645241801,
-        3341962926869172,
-        2784451614468895,
-        5074734183427099,
-        3378232985109274,
-        4863573742117920,
-        5061553206134202,
-        3226419837563943,
-        5223077521302101,
-        2829587690938674,
-        3239623660276147,
-        4648150785024424,
-        2640484424955824,
-        5244001005137355,
-        4698731144220201,
-        3759643254233421,
-        5223107058649665,
-        2431551192034734,
-        3560645207791308,
-        4051129258845212,
-        2693235496574642,
-        5479313140675763,
-        4197380144049580,
-        4256631232979623,
-        5561768864965186,
-        2483208101296530,
-        4047726706443451,
-        3694909638941617,
-        2833947883596447,
-        5360587880600238,
-        3721305028379818,
-        4594181719250609,
-        5292415759217596,
-        2728371409263397,
-        5008694363864267,
-        2560198478918321,
-        3433101322752857,
-        4174272949368987,
-        2849365729975971,
-        5182446743123417,
-        4341418178176432,
-        4069702039302209,
-        5224219847043504,
-        2380957804424357,
-        3864094305815763,
-        3710319978476348,
-        2586569308626112,
-        5332000708970694,
-        3880716903217440,
-        4556776849198810,
-        5432040577889311,
-        2552463509423511,
-        4329180747037530,
-        3190243341879989,
-        2404040322445725,
-        5233056483050788,
-        3350750284585490,
-        4946019515827503,
-        4994473328571701,
-        3047217962602391,
-        4854758581385526,
-        2818593915658526,
-        3026317855290307,
-        4674537719551276,
-        3219912829809952,
-        5355037714739015,
-        4802084705469882,
-        3469402651130931,
-        5163722021193157,
-        2615179820544563,
-        3189024104389715,
-        4240263648866753,
-        2642666541929504,
-        5117572200723525,
-        4349102410359077,
-        3936666102841153,
-        5119767594985498,
-        2695415181087784,
-        3716762299930199,
-        3829047504268968,
-        2262226255991330,
-        5485918919787048,
-        3997284864841397,
-        4391868353269049,
-        5781675865823175,
-        2824029723958195,
-        4250023694193869,
-        3531092467912755,
-        2517287874458036,
-        5455151124907310,
-        3614634815474199,
-        4966897230864328,
-        5306713295878561,
-        2922979724539797,
-        4929512348055360,
-        2945041502299296,
-        2628313308065720,
-        4828460088417319,
-        3183627600504599,
-        5093364541364135,
-        4773498062173114,
-        3327552225181380,
-        5096643883968842,
-        2429368403750438,
-        3118681269729699,
-        4339202108675880,
-        2783409534257068,
-        5473799336293189,
-        4638252902840729,
-        3784939268909250,
-        5230804582062154,
-        2571178819855390,
-        3591438375461052,
-        3908201740341668,
-        2774590638381751,
-        5290210564044509,
-        4097339081182133,
-        4255544342925342,
-        5466117371773357,
-        3013143973229242,
-        4167577498828711,
-        3354063050233634,
-        2616240275962315,
-        5205573653568715,
-        3650910919309329,
-        4808574658344886,
-        5136297436545465,
-        2600828992671007,
-        4608457366590536,
-        3305681860283571,
-        2733875284929056,
-        5075834498149402,
-        3348549390549275,
-        4907552325690784,
-        5093439175852728,
-        3229717297796008,
-        5216479779242067,
-        2786708346102577,
-        3180249628149813,
-        4648152394595623,
-        2644882874249522,
-        5279184567988299,
-        4726219336386983,
-        3768436661723087,
-        5245094872794559,
-        2397466864513327,
-        3532057366892749,
-        4041235130200602,
-        2661351400397748,
-        5525491953628850,
-        4213873757463339,
-        4276421903969832,
-        5611244468101184,
-        2460118353708691,
-        4033431578622267,
-        3686115558531503,
-        2805361383040672,
-        5363887082785581,
-        3731201035409578,
-        4643656519309362,
-        5342992217993786,
-        2709678769447206,
-        5009793067946953,
-        2530511930521266,
-        3404513615678811,
-        4163278638272282,
-        2848266754819748,
-        5224227644962904,
-        4353512269211055,
-        4085094799438019,
-        5217622374753966,
-        2379857755925542,
-        3846502387544531,
-        3698225484788666,
-        2567878814324034,
-        5325404445588292,
-        3885116827592992,
-        4602952577372379,
-        5465025117614494,
-        2528273981770136,
-        4324780148945241,
-        3152862897884467,
-        2352364077313950,
-        5253947602570274,
-        3349652247250322,
-        4957014766192048,
-        5013164621491763,
-        3053814629848472,
-        4866850924703797,
-        2779012971356958,
-        3003228645223493,
-        4671239989205290,
-        3216615231430305,
-        5372629761718727,
-        4842766902559544,
-        3470499343402037,
-        5181311923044292,
-        2609681591057588,
-        3154938302830293,
-        4240265929260607,
-        2636070273531937,
-        5158253591328325,
-        4357898100728101,
-        3954256408397891,
-        5145055419884953,
-        2688817571574057,
-        3695871577425368,
-        3816953144799014,
-        2258928388910884,
-        5490317364112168,
-        4006082298987957,
-        4427049637171130,
-        5778376659850820,
-        2810834776499893,
-        4236827540606029,
-        3523395752300849,
-        2459014694563894,
-        5485937848813996,
-        3623431043614231,
-        5000980611261385,
-        5337499216049951,
-        2929576258228630,
-        4913019807987391,
-        2928549093567904,
-        2594229248977849,
-        4815266619972645,
-        3189125425997464,
-        5099961879566759,
-        4782293617007416,
-        3331949062823623,
-        5084548988670281,
-        2410676835973158,
-        3071402535810979,
-        4327108018299430,
-        2776813534033198,
-        5505684766652100,
-        4660242731169048,
-        3798130991870660,
-        5261588757796168,
-        2567879747193503,
-        3569447604982972,
-        3901606549232803,
-        2727314185509177,
-        5341887070009564,
-        4108335269754037,
-        4285228874388127,
-        5461718921267884,
-        3012043656296507,
-        4154382553720359,
-        3334272778362657,
-        2608544633960654,
-        5211072147702089,
-        3643215678385681,
-        4821768797093687,
-        5136296765456439,
-        2607425525698208,
-        4598561224928583,
-        3272698925535026,
-        2690995536521377,
-        5067039211768217,
-        3324362951212699,
-        4944934375974817,
-        5119827318734262,
-        3236313562136618,
-        5203285507706449,
-        2749326156228017,
-        3125273910576694,
-        4642656178381094,
-        2650380969259060,
-        5304472928581066,
-        4750408725103526,
-        3777230605953106,
-        5259386507935293,
-        2374377116137647,
-        3508967486654414,
-        4030241087406617,
-        2639362505823670,
-        5560676052695473,
-        4229267456595627,
-        4295113198596521,
-        5648625711111486,
-        2446923942072211,
-        4016937830329531,
-        3678420721051950,
-        2788869509865121,
-        5356191173953068,
-        3744395041372202,
-        4687634297707059,
-        5385872229462199,
-        2698682845114023,
-        5003195461285831,
-        2509621072103219,
-        3382523380890204,
-        4150085035877401,
-        2848267291690278,
-        5258312367799255,
-        4365606360245551,
-        4100487559704773,
-        5209925390706220,
-        2378757573208999,
-        3831109761361875,
-        3686130991100984,
-        2560183168122053,
-        5317708670026434,
-        3892814884459168,
-        4644730929861597,
-        5488114320862621,
-        2515079570002712,
-        4318181198815705,
-        3118780585857074,
-        2313881971191070,
-        5262744228405793,
-        3354051097745042,
-        4966910370711216,
-        5024159198535985,
-        3061510674503193,
-        4871247357713588,
-        2746028693775774,
-        2988935662263367,
-        4661345191448872,
-        3219914167368482,
-        5379227095998406,
-        4877951272943670,
-        3473795461451191,
-        5193404669146434,
-        2604183496047668,
-        3126350461669206,
-        4236969272250300,
-        2637170185822755,
-        5191238534363460,
-        4366693657010340,
-        3970748007503173,
-        5162646663258136,
-        2686618010540714,
-        3679379438823512,
-        3805958162738981,
-        2254531013356709,
-        5483720966128039,
-        4017078219648053,
-        4460032434295483,
-        5775077453878466,
-        2806436056287799,
-        4222532277911884,
-        3515699036688816,
-        2410637119057464,
-        5503530701493291,
-        3632227002940056,
-        5025169057704778,
-        5360588554433182,
-        2935073413714455,
-        4896527267788350,
-        2918653352086432,
-        2571140439860155,
-        4802073151528100,
-        3195722630761625,
-        5105459706010663,
-        4787790503526582,
-        3339644704573642,
-        5072454092460231,
-        2401880336506407,
-        3031820517242148,
-        4315013792916005,
-        2779013091646768,
-        5524376459738947,
-        4676735000964504,
-        3813522140741190,
-        5285775997587526,
-        2564580809656736,
-        3550755906127036,
-        3892812066433441,
-        2688833556961083,
-        5383668373453786,
-        4120430165168053,
-        4313814162527520,
-        5457320338274218,
-        3010943473580094,
-        4138989256837927,
-        3318879881915552,
-        2601948637935569,
-        5205575394635079,
-        3641017727162641,
-        4834962936496056,
-        5136296094367669,
-        2614021924376353,
-        4586466463451590,
-        3244113634513457,
-        2656911880611490,
-        5051646722170393,
-        3304574155602716,
-        4973520735496737,
-        5139618257499700,
-        3245109118819371,
-        5188991722589136,
-        2718540633336242,
-        3077994908482359,
-        4631662136509476,
-        2655878930050870,
-        5317667197748554,
-        4771299310369701,
-        3787124598551893,
-        5267081610178107,
-        2364481238473136,
-        3491375567073231,
-        4018147264680985,
-        2630567347864632,
-        5581566768513200,
-        4244660753205163,
-        4313804493615530,
-        5672813351196475,
-        2443625001009300,
-        3999344973062075,
-        3669625835205421,
-        2782273107773218,
-        5346296375266987,
-        3757589046818091,
-        4725015542946996,
-        5421055524793781,
-        2695383636662953,
-        4993299455024069,
-        2497526038272180,
-        3366031240980572,
-        4136891298998168,
-        2847168316932903,
-        5281402242532053,
-        4377700451280047,
-        4115880454058311,
-        5203328052503979,
-        2377657524710312,
-        3814617489598291,
-        3674036497413303,
-        2555785925995591,
-        5308913516528576,
-        3902711428101281,
-        4681012394907614,
-        5499108895809692,
-        2512880140700825,
-        4309383896517207,
-        3087996271711154,
-        2288594004076447,
-        5259446363071776,
-        3362847459578899,
-        4977905621206960,
-        5028556571982768,
-        3068107207399194,
-        4867947746977459,
-        2719641217132958,
-        2979040861605448,
-        4648151589707047,
-        3225411994198436,
-        5384725190488262,
-        4908737462205493,
-        3479290871192121,
-        5197801236766528,
-        2597585889409845,
-        3102161203889367,
-        4229274032253242,
-        2639369611728036,
-        5214328275140291,
-        4376588859007012,
-        3986140632115271,
-        5170342570152344,
-        2684418316196267,
-        3662887301145944,
-        3793863803137956,
-        2252332526971687,
-        5477124702193574,
-        4028073469741365,
-        4489717233014332,
-        5771778247906239,
-        2807534896057785,
-        4208237552087755,
-        3508002186858927,
-        2373254659304249,
-        5507929414910506,
-        3641023095962264,
-        5040562216565962,
-        5374881665312797,
-        2941669946610456,
-        4878935215961661,
-        2908757612827552,
-        2559046613849148,
-        4787780171455651,
-        3202319834745881,
-        5110957532454567,
-        4793287390576564,
-        3351738796006860,
-        5060359196119109,
-        2394183352067751,
-        3001034591170852,
-        4302919701881508,
-        2782312163527473,
-        5530973927580994,
-        4689928602314007,
-        3830013338111048,
-        5302267058505923,
-        2560182226274465,
-        3534263767918653,
-        3882917803571232,
-        2659148618257469,
-        5413355182948695,
-        4132524524760501,
-        4339101318174880,
-        5451822377481896,
-        3010942668273728,
-        4122496985722278,
-        3304586364056991,
-        2595352507561683,
-        5195680731089605,
-        3643217420314130,
-        4847057564401720,
-        5136295423279027,
-        2621717968900131,
-        4573272324437957,
-        3219925852870449,
-        2633822937932451,
-        5036254230601368,
-        3291381892625821,
-        4993311404388129,
-        5153911369426994,
-        3255004186729901,
-        5173598425713485,
-        2695451288793138,
-        3036213732309047,
-        4615170268585379,
-        2661376890842552,
-        5320966400594121,
-        4786692068798117,
-        3798118774000343,
-        5267080668283449,
-        2360082519181234,
-        3478182097313871,
-        4004953527805464,
-        2629468504822075,
-        5587064724202031,
-        4257854623905195,
-        4332495788634667,
-        5682707742508089,
-        2443624597979285,
-        3981752384229946,
-        3660830680793643,
-        2776776220196643,
-        5335301930209066,
-        3770782917915820,
-        4756899766395060,
-        5448542372817331,
-        2699781011978027,
-        4983403447851843,
-        2492027807087925,
-        3353937283111516,
-        4123697427900439,
-        2847168853803305,
-        5293497269163091,
-        4389794676663471,
-        4131273214193992,
-        5195631068587177,
-        2375457964583850,
-        3799224863549266,
-        3661942003725493,
-        2551388818877130,
-        5300118228943935,
-        3915905970541346,
-        4711796972510559,
-        5498008844138907,
-        2517277650763034,
-        4298388242704086,
-        3061609332594993,
-        2277599554033696,
-        5246253031872543,
-        3376041466067092,
-        4986701848315952,
-        5030754923618478,
-        3075803386140571,
-        4855852851533362,
-        2700949650534814,
-        2969146062130505,
-        4634958121262373,
-        3229810309144869,
-        5390223151281221,
-        4932926313002548,
-        3486985841191482,
-        5194501894857662,
-        2592087660313271,
-        3083470041115223,
-        4219379232525112,
-        2641569171853862,
-        5227522679442369,
-        4385384415158308,
-        4000433880362824,
-        5168143276203671,
-        2681119244441901,
-        3646395297817815,
-        3782868821078051,
-        2249034663045288,
-        5468329280260261,
-        4039068317839158,
-        4516104033590205,
-        5767379530437309,
-        2808633736597819,
-        4193943229046730,
-        3500305471246895,
-        2346867315303739,
-        5499134128277288,
-        3650918566394393,
-        5052656977774026,
-        5378179660300828,
-        2948266613855129,
-        4862442675893691,
-        2899961251369888,
-        2546952790856253,
-        4774586702879905,
-        3210016550357914,
-        5116455358898599,
-        4798784277626803,
-        3362733241327183,
-        5048264433995715,
-        2386486368020008,
-        2979045026163237,
-        4291924988256930,
-        2784511589435699,
-        5530974597905985,
-        4703122070758551,
-        3847604584111433,
-        5309962294835009,
-        2556883288868898,
-        3518871141868476,
-        3871923626559775,
-        2641557904412096,
-        5429848255303381,
-        4144618750143158,
-        4363289230367905,
-        5447423794099751,
-        3009842485557315,
-        4106004713958310,
-        3291392358741407,
-        2588756377318869,
-        5184686554336067,
-        3649814759021970,
-        4859152192176312,
-        5136294752190385,
-        2628314367709348,
-        4558978807494468,
-        3200135446388401,
-        2620629599639715,
-        5021961250528919,
-        3283686784870942,
-        5003207005241120,
-        5161607143673009,
-        3264899254509102,
-        5159304640334539,
-        2681157500143539,
-        3004328160523320,
-        4597578619937697,
-        2666874851634362,
-        5322066449099976,
-        4798786024562725,
-        3808013975217370,
-        5258284038498999,
-        2355683935799219,
-        3464988494651215,
-        3990660279298711,
-        2628369664281661,
-        5582667348554542,
-        4271048360651051,
-        4351187217871403,
-        5678309156343607,
-        2443624061108502,
-        3964160198179258,
-        3652035123861803,
-        2771279198928421,
-        5325407130865577,
-        3783976789013549,
-        4779988701865780,
-        5465034238517681,
-        2705277899292588,
-        4973507574766272,
-        2486529712078519,
-        3340743814666716,
-        4111603202517015,
-        2847169390673578,
-        5294597449149009,
-        4401888767697968,
-        4146666108547529,
-        5187934084539432,
-        2374357781867563,
-        3783832237631186,
-        3649847510037812,
-        2546991577672012,
-        5291322941228348,
-        3931298865674146,
-        4734885907982175,
-        5495809418481946,
-        2520575648775964,
-        4285194103552212,
-        3039620037075377,
-        2267704753508129,
-        5231960052193822,
-        3389235471513492,
-        4996597587052848,
-        5032953275916461,
-        3083499430795291,
-        4841559336024112,
-        2689954397031583,
-        2959251262786762,
-        4622864164445476,
-        3235308135718951,
-        5394621734533188,
-        4949418448055092,
-        3496880237232188,
-        5183506376956860,
-        2585490053675577,
-        3068077682580183,
-        4207285007541046,
-        2643768597893031,
-        5230821748067264,
-        4394180105527204,
-        4015826640498505,
-        5160446428059158,
-        2678919684315183,
-        3629903160141015,
-        3770774461607970,
-        2245736665032361,
-        5460633370085795,
-        4051162543091127,
-        4535894300877885,
-        5764080324465082,
-        2809732577137214,
-        4180749088982601,
-        3492608755634863,
-        2333673976485180,
-        5484841284392871,
-        3659714659416474,
-        5064751739766346,
-        5380378146154395,
-        2954863146751130,
-        4844850624067002,
-        2891165024261024,
-        2534858968125758,
-        4761393234435360,
-        3216613754342044,
-        5120853673845926,
-        4804281030459315,
-        3373727820734161,
-        5035070026157888,
-        2379888761513514,
-        2964752043466533,
-        4279830763004577,
-        2787810661189429,
-        5530975268995904,
-        4717415185048727,
-        3865196233026635,
-        5308861841309502,
-        2553584217114531,
-        3503478515950524,
-        3859829535398943,
-        2634961769838658,
-        5433147591447635,
-        4156712975395383,
-        4383079498441377,
-        5441925833307557,
-        3008742302840901,
-        4090611953822629,
-        3277098707580447,
-        2582160246944984,
-        5173692243364800,
-        3660809742777107,
-        4871246819950904,
-        5136294081101744,
-        2636010412233125,
-        4545784802178882,
-        3186941438455602,
-        2610734665028260,
-        5006568758828822,
-        3283687721895968,
-        5009804341745824,
-        5168203542086832,
-        3275893834047152,
-        5143911343327817,
-        2673460379526964,
-        2981238949670072,
-        4579987104850976,
-        2672372946774844,
-        5322067120190022,
-        4810880115465892,
-        3819008688842716,
-        5248388166195125,
-        2351285218199349,
-        3450695514578639,
-        3977466542418582,
-        2627270823742015,
-        5577170595985965,
-        4284241963313324,
-        4369878512890540,
-        5671711550222773,
-        2443623658455574,
-        3946568414784569,
-        3643239030454058,
-        2765782311746854,
-        5314412820025383,
-        3797170660111406,
-        4795381592815157,
-        5471630499432240,
-        2709675408933038,
-        4962512055835198,
-        2481031617068601,
-        3328649857849692,
-        4098409465637014,
-        2847169793326124,
-        5291299854591311,
-        4413982858732592,
-        4163158380310986,
-        5180237100491814,
-        2373257733369005,
-        3767339965867728,
-        3638852393760180,
-        2542594336466894,
-        5282527787861434,
-        3947791137828900,
-        4750278933543392,
-        5492510480945305,
-        2524973158547485,
-        4272000098366034,
-        3024227005887025,
-        2258909331574305,
-        5218766717966877,
-        3402429476829077,
-        5006493325789744,
-        5035151628083500,
-        3091195609536796,
-        4826166173366191,
-        2680058657641248,
-        2949356463311819,
-        4609670561652131,
-        3239706450665256,
-        5399020317785155,
-        4959313245164979,
-        3507874682035005,
-        5170311969640377,
-        2579991824447802,
-        3053784836594263,
-        4194091404878901,
-        2645968023801000,
-        5227524018773438,
-        4404075173306276,
-        4030119889006538,
-        5151650066732181,
-        2675620612560944,
-        3613411022595158,
-        3759779479548066,
-        2243538312733738,
-        5451837948283554,
-        4062157391064377,
-        4552386704503613,
-        5759681606865208,
-        2810831283458880,
-        4167555217878727,
-        3484912040022703,
-        2325978198426046,
-        5470548438538277,
-        3669610129979675,
-        5076846501758794,
-        5382576632538907,
-        2961459679647130,
-        4827258572240184,
-        2881269151175457,
-        2523864657154238,
-        4747100254362911,
-        3224310469954077,
-        5126351634507814,
-        4809777917640626,
-        3385821777682259,
-        5022975264034494,
-        2372191777465771,
-        2950458928913829,
-        4268836049249056,
-        2791109598725431,
-        5529876428458174,
-        4730608787711128,
-        3882788016418124,
-        5301164857895228,
-        2550285145360164,
-        3488086024119099,
-        3846635798522782,
-        2632763416090308,
-        5426551462540624,
-        4168807200647737,
-        4398472256744609,
-        5436427872515364,
-        3008741497534664,
-        4074119682059044,
-        3263904702264863,
-        2575564116702042,
-        5162698066742206,
-        3675103260504980,
-        4883341582074296,
-        5136293410013230,
-        2643706322670246,
-        4531491151017664,
-        3179244586670514,
-        2600839731335716,
-        4991176267128597,
-        3289185548050465,
-        5015302168189728,
-        5174799806547120,
-        3285788901826353,
-        5129617558079942,
-        2665763395349430,
-        2966945966316856,
-        4562395589895199,
-        2678970419194303,
-        5323167302907717,
-        4822974072413861,
-        3828903890970717,
-        5237392647264051,
-        2346886634817207,
-        3437501911785038,
-        3963173159562006,
-        2626171983202241,
-        5571673709067308,
-        4297435700193325,
-        4388569807909548,
-        5664014432088371,
-        2443623255802775,
-        3930076277238200,
-        3635542448801578,
-        2760285424696230,
-        5304517886464166,
-        3811464177054640,
-        4808575731301813,
-        5471629960969518,
-        2715172295983664,
-        4952616182749627,
-        2475533387840955,
-        3316555900901595,
-        4085215728756886,
-        2847170330196269,
-        5286902613387084,
-        4426076815549361,
-        4178551274664522,
-        5173639628071845,
-        2372157684870447,
-        3751947339949647,
-        3626757900072500,
-        2539296606758352,
-        5272632988518072,
-        3964283409592229,
-        4765672095940063,
-        5490311055036568,
-        2529370668188062,
-        4258806227268176,
-        3011032730831410,
-        2250113909509538,
-        5204473737894556,
-        3415623482144534,
-        5015289687247791,
-        5037349980250539,
-        3098891654191517,
-        4811872656422829,
-        2671262296183584,
-        2939461663836875,
-        4596477093207457,
-        3245204277239338,
-        5402319255322817,
-        4968108666834611,
-        3521068284831038,
-        5158217207516983,
-        2573394217810109,
-        3039491856521687,
-        4181997179495603,
-        2649266961336746,
-        5225325666738492,
-        4412870863806245,
-        4045512783359947,
-        5142853839492244,
-        2673420918216626,
-        3596919019267028,
-        3747684985860385,
-        2241339826348331,
-        5444142037977889,
-        4074251616316603,
-        4566680220924221,
-        5756382400893111,
-        2811930123998402,
-        4154361346780869,
-        3477215190192943,
-        2319381933965375,
-        5456255592683556,
-        3679505600411932,
-        5088941263882313,
-        5385874630551450,
-        2969155858519579,
-        4809666654762294,
-        2872472789717794,
-        2512870346051647,
-        4733906785918238,
-        3230907673938334,
-        5129650437696549,
-        4815274804690866,
-        3396816357089237,
-        5009780856065596,
-        2363395281790380,
-        2937265460469157,
-        4256741958214431,
-        2794408670479033,
-        5528777588051260,
-        4743802390373400,
-        3900379665591757,
-        5291268851113786,
-        2546986207823526,
-        3472693398201147,
-        3832342415797662,
-        2631664709637318,
-        5418855820802125,
-        4180901291682234,
-        4412765638423841,
-        5430929777505443,
-        3007641314687307,
-        4057627410295588,
-        3249611185321631,
-        2570067497955803,
-        5151703889988667,
-        3688297131602836,
-        4895436209849016,
-        5136292738924717,
-        2651402367193896,
-        4518297145701950,
-        3171547736711091,
-        2590944797774117,
-        4975783775428372,
-        3297981641852066,
-        5019700483136927,
-        5182495582635183,
-        3296783481364402,
-        5114224261073348,
-        2658066277084088,
-        2954852008711864,
-        4544803940721694,
-        2684468379985985,
-        5323167973997635,
-        4835068029230757,
-        3839898604595423,
-        5226397262550833,
-        2341388405589689,
-        3424308443340237,
-        3949979422681877,
-        2626172654159171,
-        5565077310520746,
-        4310629302855726,
-        4407261102928557,
-        5657416825450673,
-        2443622853149976,
-        3912484493846967,
-        3626746221692842,
-        2754788537514535,
-        5293523575492772,
-        3824658048152369,
-        4821769736617524,
-        5470529778251693,
-        2720669317382961,
-        4942720175446329,
-        2470035292831038,
-        3304462078302298,
-        4073121369286933,
-        2848270378563118,
-        5282505506531658,
-        4439270418211763,
-        4193944034800203,
-        5165942644024227,
-        2371057636240945,
-        3736554714031565,
-        3614663406384820,
-        2534899365553106,
-        5263837835020086,
-        3979676169727910,
-        4781065124380255,
-        5488111494910104,
-        2533768177828639,
-        4246711733580237,
-        2997838457211443,
-        2242417864854690,
-        5190180892039835,
-        3428817353242391,
-        5024085914356910,
-        5039548332417579,
-        3106587698715294,
-        4796479627851564,
-        2661366423098145,
-        2930666376120907,
-        4584383002172832,
-        3250702103944363,
-        5406717838574912,
-        4976903954550452,
-        3533162375865792,
-        5145022799679157,
-        2566796611172415,
-        3025199010535766,
-        4169902954243378,
-        2651466387244587,
-        5222027937162170,
-        4422765931585318,
-        4060905543495756,
-        5135156989662227,
-        2670121846462388,
-        3581526393349074,
-        3736690138018081,
-        2239141339831724,
-        5435346750393248,
-        4085246464158781,
-        4580973737867709,
-        5751983683293237,
-        2813028964537925,
-        4142266987310660,
-        3469518474711856,
-        2312785669373759,
-        5440863235332258,
-        3688301559216285,
-        5099936514246856,
-        5388073116936090,
-        2976851903043356,
-        4793174114563252,
-        2862577050850083,
-        2501876034948927,
-        4720713183255965,
-        3238604389681439,
-        5134048886730788,
-        4820771691741234,
-        3408910314037334,
-        4997686093942201,
-        2355698297742638,
-        2922972480265508,
-        4245747244589982,
-        2797707608015035,
-        5527678747513275,
-        4756995858818072,
-        3917971314765262,
-        5280273332182711,
-        2542587624441511,
-        3457300772151994,
-        3819148544699805,
-        2629466357469767,
-        5411160179063114,
-        4192995516934460,
-        4425959509521825,
-        5425431816713378,
-        3007640643598925,
-        4041135138532131,
-        3235317668378271,
-        2564570879340637,
-        5139610201607353,
-        3702590514459413,
-        4906431460344631,
-        5136292067836205,
-        2660197789258793,
-        4504003628758588,
-        3162751241035573,
-        2582149375709349,
-        4961490795355924,
-        3306777869091875,
-        5025198309580958,
-        5189091981313199,
-        3307778060771379,
-        5098830964066625,
-        2650369158949690,
-        2943857697740344,
-        4527212425766045,
-        2691065852405443,
-        5322069133459777,
-        4847161986047526,
-        3850893318220128,
-        5215401877837487,
-        2336989822207548,
-        3412214352174540,
-        3936785551584021,
-        2626173325247045,
-        5559580557688617,
-        4323822905649072,
-        4424852886319917,
-        5650819218812975,
-        2444721827907225,
-        3894892844673334,
-        3619049640298538,
-        2750391027873960,
-        5282529264652579,
-        3837851919381299,
-        4833864364392116,
-        5470529107163180,
-        2726166204433587,
-        4931724790732983,
-        2463437551975744,
-        3292368121354201,
-        4061027144034581,
-        2848270915433007,
-        5278108399545159,
-        4451364509377333,
-        4209336929153739,
-        5158245794194210,
-        2369957453524786,
-        3721162087982539,
-        3602568778479284,
-        2531601770062291,
-        5253943035807668,
-        3996168441622312,
-        4796458287169246,
-        5484812557373591,
-        2539265199227936,
-        4233517728264523,
-        2985743695088308,
-        2234721954417442,
-        5175887912098458,
-        3442011358688920,
-        5031782629838253,
-        5042846061994795,
-        3114283877587743,
-        4781086465062698,
-        2651470684361507,
-        2921870954056011,
-        4571189399510432,
-        3256199796300717,
-        5408917398702654,
-        4985699242266293,
-        3546355978528320,
-        5131828525927987,
-        2560198870448194,
-        3010906164680917,
-        4157808728991026,
-        2654765324780332,
-        5218730073499192,
-        4431561487736615,
-        4075198792003660,
-        5126360762422291,
-        2667922286335926,
-        3565034255672145,
-        3724595644330401,
-        2236942987663917,
-        5426551328459935,
-        4097340689411135,
-        4594167743052221,
-        5748684611538868,
-        2815227316705223,
-        4129073116212673,
-        3461821624882097,
-        2305089893154240,
-        5426570389477537,
-        3698197163866142,
-        5110931764611527,
-        5390271469103130,
-        2983448436070301,
-        4775582062736562,
-        2852681177895716,
-        2490881723846335,
-        4707519714811292,
-        3246301105293472,
-        5137347690050723,
-        4826268444704819,
-        3421004405072088,
-        4984491820322231,
-        2348001313695024,
-        2909779011689636,
-        4234752530834334,
-        2802106057178685,
-        5525480395478457,
-        4770189461611545,
-        3935563098156622,
-        5270377324879413,
-        2539288686904873,
-        3441908280451640,
-        3805954673602077,
-        2628367516929865,
-        5404564183038535,
-        4205089742186814,
-        4439153514837409,
-        5419933855921313,
-        3006540326665040,
-        4024642866768546,
-        3222123528844960,
-        2559074260594398,
-        5128615890635959,
-        3715784385557270,
-        4917426576491446,
-        5136291396747820,
-        2667893833782442,
-        4489710111815098,
-        3155054391205687,
-        2572254442016677,
-        4946098303524755,
-        3315573962245029,
-        5029596624397214,
-        5195688245904560,
-        3318772640309428,
-        5083437667059902,
-        2642672174901948,
-        2931763740792247,
-        4509620910810269,
-        2696563813328197,
-        5322069804680639,
-        4859255942864423,
-        3861888031844832,
-        5205505870534189,
-        2332591104607806,
-        3399020883729739,
-        3923591680486293,
-        2625074484707142,
-        5552984159141927,
-        4338116019939249,
-        4443544315425580,
-        5643122100547502,
-        2444721425254554,
-        3878400572909876,
-        3610253547276331,
-        2745993652319912,
-        5271534819463586,
-        3851045790479029,
-        4847058503925555,
-        5469428924446764,
-        2731663225701812,
-        4921828783429685,
-        2457939456965827,
-        3281373676164823,
-        4047833272805781,
-        2849370829713072,
-        5272611646844100,
-        4463458600411958,
-        4224729823507146,
-        5150548810146593,
-        2368857405026356,
-        3705769462064457,
-        3590474284791605,
-        2529403552112468,
-        5244048370681906,
-        4012660713385769,
-        4811851449827165,
-        5482613131464983,
-        2543662843086240,
-        4220323857166664,
-        2972549421337270,
-        2227026043980322,
-        5161594932026137,
-        3455205364004505,
-        5040578991165228,
-        5045044414161835,
-        3123079433739167,
-        4765693436491432,
-        2641574811276068,
-        2913075666208842,
-        4559095442562591,
-        3261697622874798,
-        5412216470458172,
-        4995594041609910,
-        3559549581321793,
-        5119733629586993,
-        2554700775438276,
-        2997712830322771,
-        4145714503607729,
-        2658064262315949,
-        5215432343922870,
-        4441456689733289,
-        4090591686357196,
-        5117564400964626,
-        2664623080364088,
-        3549641763971918,
-        3713600662270498,
-        2235844012906030,
-        5416656395029789,
-        4108335403035586,
-        4608461259995708,
-        5744285893939123,
-        2816326157244745,
-        4115879245114815,
-        3453025397642162,
-        2299593140190144,
-        5412277543622944,
-        3708092634298271,
-        5121927149193925,
-        5392469955487898,
-        2991144480725149,
-        4757990010909744,
-        2842785304810277,
-        2480986924502462,
-        4694326246235547,
-        3252898175059873,
-        5140646627457314,
-        4832864843382964,
-        3434197873647961,
-        4971297412353333,
-        2340304329647282,
-        2897685054872611,
-        4222658305582110,
-        2805405129063359,
-        5523282177530167,
-        4783382930056090,
-        3954254258957902,
-        5260481183358516,
-        2535989615150762,
-        3426515654533687,
-        3792760668286494,
-        2627268676258890,
-        5395769029671749,
-        4218283479197889,
-        4452347385804321,
-        5415535272539296,
-        3006539655576659,
-        4008150595005089,
-        3207830012032800,
-        2553577507761374,
-        5117621713882421,
-        3730077768282775,
-        4928421826856117,
-        5136290725790508,
-        2676689390065067,
-        4476516106630456,
-        3146257895661240,
-        2563459019951781,
-        4930705811824530,
-        3324370189484710,
-        5033994939344669,
-        5203384021992624,
-        3329767219716405,
-        5068044370184380,
-        2634975056636479,
-        2920769295471927,
-        4492029261505692,
-        2703161151529927,
-        5320970964142653,
-        4872449411309096,
-        3872882745600609,
-        5194510485952044,
-        2328192521225793,
-        3386926926781641,
-        3909298431978389,
-        2626174533204936,
-        5546387760464166,
-        4351309756819251,
-        4462235610444588,
-        5636524628127533,
-        2444721022602011,
-        3860808923736242,
-        3601457320036524,
-        2741596276765865,
-        5260540508492192,
-        3864239661576759,
-        4859153131700146,
-        5469428253358251,
-        2737160112883382,
-        4910833398716467,
-        2452441227738309,
-        3269279719216725,
-        4035739047553429,
-        2850470878210609,
-        5267115028229698,
-        4476652203074232,
-        4240122583642954,
-        5142851826098977,
-        2367757356528054,
-        3690376836146503,
-        3579479168513974,
-        2526105822403797,
-        5235253082966192,
-        4029152985149099,
-        4826145100988379,
-        5480413705556375,
-        2549159864485665,
-        4207129851850950,
-        2959355147586360,
-        2219330133543074,
-        5148401597799192,
-        3468399235102233,
-        5048275706777771,
-        5047242766460076,
-        3131874990021792,
-        4750300407920295,
-        2630579426562725,
-        2904280378492617,
-        4545901839900190,
-        3267195449448752,
-        5414416030454842,
-        5004389463674551,
-        3572743183984321,
-        5106539355835823,
-        2548103168800583,
-        2984519495964625,
-        4133620278355505,
-        2661363199982638,
-        5211035102849716,
-        4451351757643434,
-        4104884934996171,
-        5109867685352338,
-        2662423520237754,
-        3534249138053836,
-        3701506168582690,
-        2234745038016942,
-        5407861107314076,
-        4120429628418884,
-        4622754776808123,
-        5740986687967154,
-        2818524509412171,
-        4102685374016829,
-        3445328682030004,
-        2292996741511744,
-        5396885186140447,
-        3716888593102752,
-        5132922399558595,
-        5394668442003738,
-        2999940171094302,
-        4740398093300783,
-        2832889565942439,
-        2471092125027518,
-        4681132643573147,
-        3260594890671906,
-        5143945564995233,
-        4838361596215477,
-        3446291964682713,
-        4958103138602163,
-        2332607345730740,
-        2884491452079011,
-        4211663591957533,
-        2809803578227008,
-        5521083825495221,
-        4797676044346267,
-        3971846042480334,
-        5250585176055218,
-        2532690677614252,
-        3412222540112309,
-        3779566797188766,
-        2626169969936715,
-        5388073387801666,
-        4230377570232387,
-        4465541391119904,
-        5410037311747232,
-        3005439472860629,
-        3992757834869407,
-        3193536360871713,
-        2549180400642783,
-        5105528025501107,
-        3744371151008408,
-        4939416943002932,
-        5136290054702124,
-        2685484811998764,
-        4462222455469366,
-        3138560911613627,
-        2555763109514660,
-        4916412697534354,
-        3333166282506791,
-        5038393254161180,
-        5209980286453041,
-        3340761665036725,
-        5052651207395386,
-        2626178426743361,
-        2910874361910326,
-        4475537258177820,
-        2709758623949385,
-        5319872257822266,
-        4884543368257065,
-        3883877593443041,
-        5183515101238699,
-        2323793803626179,
-        3373733324119111,
-        3896104560880661,
-        2626175204292681,
-        5538691984507428,
-        4364503359481653,
-        4480927039681452,
-        5629927021489964,
-        2445819997359516,
-        3844316786190513,
-        3592661227014445,
-        2738298278752937,
-        5249546197520927,
-        3878532910084666,
-        4871247759474737,
-        5468328070641963,
-        2743756645779511,
-        4900937391413170,
-        2446943132728520,
-        3258285274027475,
-        4023644688083349,
-        2851570792490546,
-        5262717921374143,
-        4488746159891131,
-        4256614989624137,
-        5135154842051360,
-        2366657308029880,
-        3676083721856196,
-        3567384540608568,
-        2523907604453973,
-        5225358417840302,
-        4045645122694829,
-        4840438752018521,
-        5478214145430039,
-        2553557374126114,
-        4195035492380739,
-        2946160873835322,
-        2212733734733602,
-        5134108617595671,
-        3481593240417818,
-        5055972556476970,
-        5050540630255020,
-        3140670680390944,
-        4734907379480101,
-        2620683687695015,
-        2896584602273224,
-        4533807748865566,
-        3272693141805105,
-        5416615590582712,
-        5013184751390393,
-        3585936920995649,
-        5093345082084782,
-        2541505427945289,
-        2971326161737551,
-        4121526053103154,
-        2664662137518383,
-        5206637727427762,
-        4460147313794604,
-        4120277829349707,
-        5101071323894673,
-        2659124448483644,
-        3518856646222410,
-        3690511186522787,
-        2233646063258799,
-        5397966173752859,
-        4132523987888839,
-        4635948782123706,
-        5736587970367410,
-        2820722861710669,
-        4090591014546619,
-        3436532320703414,
-        2287499988547648,
-        5382592474503454,
-        3726784063665954,
-        5142818272644290,
-        5396866928388506,
-        3007636215749150,
-        4722806041473965,
-        2822993692988072,
-        2461197325552573,
-        4667939175128602,
-        3268291472197283,
-        5146144990774304,
-        4844957994893623,
-        3459485433258586,
-        4946008376478897,
-        2323810850055350,
-        2872397495130914,
-        4200668878333086,
-        2814202027390529,
-        5517785961701299,
-        4810869512790940,
-        3990537203281613,
-        5240689168752049,
-        2529391605860141,
-        3397929560039860,
-        3766372926090911,
-        2626170641024460,
-        5380377745931456,
-        4242471795484742,
-        4478735396435616,
-        5404539350955168,
-        3005438801772375,
-        3976265563105822,
-        3180342355556258,
-        2544783293524191,
-        5094533714529714,
-        3757564887888409,
-        4950412193498675,
-        5136289383613869,
-        2694280234063661,
-        4447928938525876,
-        3129764550155837,
-        2546967687449764,
-        4901020205834130,
-        3341962375528873,
-        5041692057349915,
-        5217676062541107,
-        3352855756071478,
-        5037257910388664,
-        2618481442826692,
-        2899879916590005,
-        4457945609004316,
-        2716356096499915,
-        5317673905787320,
-        4896637325073835,
-        3895971818695520,
-        5172519716525481,
-        2319395220244165,
-        3361639367302085,
-        3882910689651734,
-        2626175875249226,
-        5532095585960739,
-        4377696962143927,
-        4498518823072683,
-        5622229903224620,
-        2445819594707101,
-        3826725002668079,
-        3584964511402286,
-        2735000280608809,
-        5238551752331806,
-        3891726781182396,
-        4883342387380400,
-        5468327399553579,
-        2749253532961080,
-        4889942006699952,
-        2441444903501002,
-        3247290828707024,
-        4010450951203350,
-        2852670840987955,
-        5256121656914109,
-        4501939762684477,
-        4272007883977672,
-        5128557369631520,
-        2366656636941753,
-        3660691095807042,
-        3555290046920761,
-        2521709252155093,
-        5215463618627885,
-        4062137394458286,
-        4854732403179735,
-        5474915207893783,
-        2559054395525538,
-        4181841621282753,
-        2932966600215356,
-        2206137201706402,
-        5119815771740951,
-        3494787111646619,
-        5062569894548521,
-        5052738982422061,
-        3149466236673440,
-        4719514350908964,
-        2610787814740648,
-        2888888826053703,
-        4521713657699998,
-        3278190968510130,
-        5418815284928310,
-        5023079550734011,
-        3599130523658177,
-        5080150674115885,
-        2534907821307596,
-        2958132693161549,
-        4110531205260978,
-        2669060452464048,
-        5202240486354480,
-        4470042381573677,
-        4135670589485514,
-        5092275096654737,
-        2656924888357438,
-        3503464020304327,
-        3678416692834980,
-        2233646599997231,
-        5389170886168090,
-        4144618213141194,
-        4649142921526073,
-        5732189252767666,
-        2822921213878094,
-        4077397143448761,
-        3428835605091256,
-        2282003235583552,
-        5367200117021085,
-        3736679534098083,
-        5152714011381312,
-        5400164926401179,
-        3015332260272799,
-        4705214123865003,
-        2813097954120362,
-        2452402037705404,
-        4654745572466202,
-        3275988187809188,
-        5149443794094623,
-        4851554259484984,
-        3471579524293337,
-        4932814102727728,
-        2316113866007736,
-        2860303538313889,
-        4189674030359710,
-        2818600476685250,
-        5515587743883953,
-        4825162627081117,
-        4008128986672973,
-        5230793161448880,
-        2524993156695983,
-        3383636445618482,
-        3753179054993184,
-        2625071800353228,
-        5371582726782397,
-        4255665398147017,
-        4491929267402399,
-        5399041255945504,
-        3005437996466393,
-        3960872802970141,
-        3166048704395172,
-        2540386052318814,
-        5083539537776048,
-        3771858270745113,
-        4960307932235569,
-        5136288712525485,
-        2704175301973933,
-        4434734933210290,
-        3120968054611519,
-        2539271642794916,
-        4886727225761681,
-        3350758468682026,
-        5044990860669850,
-        5224272327132468,
-        3363850335609526,
-        5021864747599798,
-        2609684812933574,
-        2889984982897460,
-        4440353959830812,
-        2724052946329420,
-        5316575065249078,
-        4909830793518508,
-        3906966532320095,
-        5161524331812136,
-        2314996502644551,
-        3349545276136259,
-        3869716818554006,
-        2627275923746762,
-        5524399809872929,
-        4391990076565177,
-        4517210252178346,
-        5615632296587051,
-        2446918703682461,
-        3810232865122349,
-        3576168418380208,
-        2731702416682281,
-        5226457929863837,
-        3906020164038974,
-        4894337637744943,
-        5467227216968492,
-        2755849931639481,
-        4880046133614383,
-        2434847296863437,
-        3237395895014478,
-        3998356591733270,
-        2854870266895539,
-        5250625038430779,
-        4514033719501375,
-        4287400778200135,
-        5120860519801632,
-        2365556588443578,
-        3645298335671360,
-        3543195419015355,
-        2519511034205141,
-        5204469441874348,
-        4079729177980464,
-        4869026188427604,
-        5472715781985303,
-        2564551416793891,
-        4168647615967166,
-        2919772326464319,
-        2199540802896930,
-        5105522791668631,
-        3509080628589980,
-        5069167098402215,
-        5056036711999279,
-        3159361304583712,
-        4705220699747747,
-        2599792430027434,
-        2881192915747653,
-        4508520189255326,
-        3283688660866355,
-        5419915333428276,
-        5032974350208701,
-        3612324126320577,
-        5066956400364843,
-        2528310080452303,
-        2944939358803403,
-        4098436980008755,
-        2672359390130736,
-        5197843245150126,
-        4479937449483823,
-        4151063483838920,
-        5084578246824849,
-        2654725194013503,
-        3488071528473029,
-        3667421710775077,
-        2232547625238959,
-        5379275952606874,
-        4156712438393421,
-        4663436438469559,
-        5728890046795827,
-        2825119566045519,
-        4064203272350774,
-        3420039243633594,
-        2277605860029375,
-        5352907271166365,
-        3746575004530212,
-        5162609884335933,
-        5402363278568219,
-        3024127816555423,
-        4687622072038314,
-        2803202081034924,
-        2443606749858107,
-        4641552103890458,
-        3284784280831269,
-        5150543708377117,
-        4857051012317626,
-        3484772992869209,
-        4919619828976559,
-        2308416747742394,
-        2848209447148064,
-        4178679316735262,
-        2822998925848899,
-        5512289880089903,
-        4838356095656734,
-        4026820147474252,
-        5219797642517808,
-        2521694084810928,
-        3369343465545904,
-        3741084695523104,
-        2625072471440844,
-        5362787573284411,
-        4267759489312588,
-        4505123272718110,
-        5393543295153568,
-        3005437325378267,
-        3944380531075484,
-        3151755187451813,
-        2537088456827869,
-        5071445715177007,
-        3786151653470746,
-        4970203670972464,
-        5137387553065006,
-        2712970723907757,
-        4420441550484528,
-        3112171558936130,
-        2532675244116515,
-        4871334734061585,
-        3360654073331883,
-        5048289798076569,
-        5231968103220534,
-        3375944426644278,
-        5006471450593076,
-        2601987694668105,
-        2880090183422514,
-        4423861822154141,
-        2730650418879821,
-        5314376847431732,
-        4921924616117678,
-        3917961380162526,
-        5150528947098920,
-        2310597919262666,
-        3338550830947009,
-        3856523081673879,
-        2628376106462155,
-        5516703899698464,
-        4405183679227452,
-        4535901547197481,
-        5609034824167211,
-        2448017678571166,
-        3793740727576492,
-        3567372191271473,
-        2728404418669097,
-        5215463618892444,
-        3919214035136832,
-        4906432265519533,
-        5467226545880109,
-        2762446464666553,
-        4869050748901167,
-        2429349201853775,
-        3226401584042955,
-        3986262232132247,
-        2855970181175219,
-        5245128419816249,
-        4527227322163650,
-        4302793672553541,
-        5113163535623072,
-        2365556051573308,
-        3631005355598781,
-        3531100791109950,
-        2518412327751764,
-        5194574642530731,
-        4096221315526193,
-        4883319839588818,
-        5470516221859096,
-        2571147949820963,
-        4155453744869180,
-        2906578052713409,
-        2194043781497377,
-        5091229811596182,
-        3522274499687709,
-        5075764436473766,
-        5059334575925296,
-        3168156860735136,
-        4689827671176610,
-        2589896556941996,
-        2874596651155907,
-        4496426098220702,
-        3290285999068212,
-        5422115027773874,
-        5041769637924544,
-        3626617240741952,
-        5053762126613675,
-        2521712473814737,
-        2932845536204104,
-        4086342754625461,
-        2676757839294257,
-        5192346492449069,
-        4489832517262897,
-        4165356732215879,
-        5075782019584913,
-        2652525633887297,
-        3472678902554946,
-        3655327217087399,
-        2233647673735983,
-        5369381019045657,
-        4168806663776719,
-        4676630577871926,
-        5724491329196084,
-        2827317918213072,
-        4052109047098420,
-        3411243016524860,
-        2273208618692926,
-        5337514779466140,
-        3756470474962469,
-        5172505757290683,
-        5405661276580892,
-        3032923506924575,
-        4670030154429224,
-        2793306207949485,
-        2434811327793209,
-        4628358501228058,
-        3292480996574245,
-        5152743134156444,
-        4863647411126845,
-        3497966595531736,
-        4906425555225518,
-        2299620252067004,
-        2836115490199967,
-        4168784114738463,
-        2827397375012420,
-        5508992150644525,
-        4852649075729183,
-        4044411930865610,
-        5209901769432367,
-        2518395147274673,
-        3355050351124655,
-        3727890690207650,
-        2626172654156108,
-        5355091931414202,
-        4280953226192718,
-        4518317277902750,
-        5389144845989408,
-        3005436654290140,
-        3928987770939803,
-        3137461536290854,
-        2533790861336924,
-        5060451538423342,
-        3800445036196251,
-        4980099409840430,
-        5137386747759024,
-        2722865791818030,
-        4407247545168942,
-        3103375197478340,
-        2524979333679266,
-        4857041619640337,
-        3369450166353964,
-        5050489089768984,
-        5239663879308728,
-        3388038517810101,
-        4991078287804211,
-        2593191064774987,
-        2870195249860913,
-        4407369818826141,
-        2738347268709326,
-        5312178495265586,
-        4935118084693424,
-        3930055605546077,
-        5139533562385575,
-        2306199201663052,
-        3326456873998910,
-        3843329210576152,
-        2630575666587467,
-        5509008123610527,
-        4419476793517630,
-        4553493464806440,
-        5601337705901868,
-        2449116787546654,
-        3777248455813034,
-        3558576098249267,
-        2726205932152488,
-        5204469173703452,
-        3933507283644610,
-        4917427381797548,
-        5466126363163950,
-        2770142374972730,
-        4859154741597998,
-        2423850972626257,
-        3216506650350280,
-        3974168006879896,
-        2858169741431475,
-        5238532289705015,
-        4540420790739396,
-        4318186566907075,
-        5106566063203232,
-        2364455868857660,
-        3616712241177403,
-        3519006297422144,
-        2517313621429331,
-        5184679977404970,
-        4112713587289523,
-        4896513978991311,
-        5468316795950744,
-        2576644971089315,
-        4143359385398970,
-        2893383778962372,
-        2188546894315424,
-        5078036343151510,
-        3536567882544413,
-        5082361774676388,
-        5062632439720242,
-        3178052062863264,
-        4674434642605345,
-        2578901306446509,
-        2868000386564161,
-        4484332007186207,
-        3295783691555509,
-        5422115564646064,
-        5051664303050434,
-        3640910355032255,
-        5040567852862634,
-        2515114867177299,
-        2920751713473734,
-        4075347906783158,
-        2681156154371121,
-        5187949251244715,
-        4499727585041843,
-        4180749626569285,
-        5068085169755153,
-        2650326073761218,
-        3458385922482368,
-        3644332235027368,
-        2233648210605230,
-        5359486219833240,
-        4180900754811346,
-        4688725071559860,
-        5721192123224245,
-        2829516270380497,
-        4038915175869362,
-        3402446655067199,
-        2268811243269693,
-        5323221933611420,
-        3766365945525670,
-        5181302118748601,
-        5407859762965789,
-        3041719063207071,
-        4651338590974759,
-        2782310957585071,
-        2427115551573688,
-        4616264410193562,
-        3301277089596326,
-        5153843182656795,
-        4870243675587135,
-        3511160198194263,
-        4893231281474477,
-        2291923268019389,
-        2825121044879646,
-        4157789401114016,
-        2832895335934916,
-        5504594775222571,
-        4865842678391585,
-        4063103091666889,
-        5200005762129199,
-        2515096075520690,
-        3340757236834349,
-        3714696819109923,
-        2626173191025868,
-        5346296912265016,
-        4294146828854993,
-        4530411771590557,
-        5383646750979745,
-        3006535360612061,
-        3912495633394074,
-        3123168019347496,
-        2530493131759195,
-        5048357715824174,
-        3814738284704156,
-        4988895636949549,
-        5138485588298545,
-        2732760725510702,
-        4392954028094381,
-        3094578701934023,
-        2518382800652065,
-        4841649127940113,
-        3379345771134892,
-        5052688515548055,
-        5247359655527866,
-        3400132608844853,
-        4975684990797490,
-        2585494080727374,
-        2860300316168239,
-        4389778169652638,
-        2746044252887630,
-        5308880765820336,
-        4947212041510194,
-        3941050319170779,
-        5128538043323559,
-        2301800484063565,
-        3315462294460860,
-        3830135339478296,
-        2631675849302602,
-        5501312213304862,
-        4432670262093248,
-        4571085382284455,
-        5594740099264300,
-        2450215896522143,
-        3760756318136232,
-        3549779871009461,
-        2722908068356904,
-        5192375351104284,
-        3946701154742468,
-        4928422632162090,
-        5466125692075567,
-        2776738773782074,
-        4848159356884782,
-        2418352877616595,
-        3205512205160902,
-        3962073647409945,
-        2861468678966707,
-        5231936159462581,
-        4553614259184071,
-        4333579461260481,
-        5098869079155745,
-        2364455331987389,
-        3602419126887225,
-        3506911669516739,
-        2516214780758098,
-        5174785178061353,
-        4130305236463028,
-        4910807764239180,
-        5466117370042393,
-        2583241504116516,
-        4130165514170040,
-        2879089993714630,
-        2184149384674720,
-        5063743497296790,
-        3550861265269918,
-        5088959112748067,
-        5065930169297588,
-        3187947130642464,
-        4659041614034208,
-        2569005433361071,
-        2861403987754559,
-        4472237916020511,
-        3302380895539509,
-        5423215747363758,
-        5061559102525125,
-        3654104092043454,
-        5028472956521514,
-        2508517126322005,
-        2908657890743235,
-        4063253681530936,
-        2686654115162417,
-        5182452364325802,
-        4510722164579765,
-        4196142520922819,
-        5059288942515217,
-        2648126379417539,
-        3442993430651069,
-        3632237741339690,
-        2234748259102126,
-        5349591286271896,
-        4192994980063572,
-        4701919210962226,
-        5716793405624630,
-        2832814134306897,
-        4026820816399153,
-        3393650293609537,
-        2264414001933116,
-        5307829576129052,
-        3776261281740070,
-        5190098480075575,
-        5411157626891806,
-        3051614131117471,
-        4633746673365670,
-        2772415084499633,
-        2418320263726390,
-        4603070941748891,
-        3308973805339430,
-        5154943096939418,
-        4877939451675329,
-        3525453178397910,
-        4881136519351084,
-        2284226283971903,
-        2814126465341597,
-        4146794553140641,
-        2838393162508612,
-        5500197534149418,
-        4880135658464034,
-        4081794386686023,
-        5190109754826032,
-        2511797003766835,
-        3327563768258475,
-        3701502948012068,
-        2627273373741003,
-        5337501758767031,
-        4306240920020692,
-        4543605776906268,
-        5379248301684514,
-        3006534689524062,
-        3897102873258265,
-        3108874368317482,
-        2527195402050393,
-        5037363539070638,
-        3829031667560732,
-        4997691864058667,
-        5139584428838067,
-        2743755304917678,
-        4378660511151019,
-        3084682694630729,
-        2511786401842592,
-        4827356147867666,
-        3389241375784749,
-        5054887941458326,
-        5255055431616060,
-        3413326211638324,
-        4960291828008625,
-        2576697450834256,
-        2851504894103469,
-        4373286032107039,
-        2753741102717135,
-        5306682413654063,
-        4960405375737140,
-        3953144678640985,
-        5117542658610343,
-        2297401900550735,
-        3303368337643706,
-        3816941468380569,
-        2633875409427914,
-        5492516925720222,
-        4446963376383426,
-        4588677165675686,
-        5588142492626861,
-        2452414382907679,
-        3744264180590375,
-        3540983643769528,
-        2721809093467815,
-        5181381040132891,
-        3960994403381318,
-        4938318236681257,
-        5466124886769585,
-        2784434818436922,
-        4838263483799215,
-        2412854648389204,
-        3196716783096131,
-        3949979287939866,
-        2863668104874163,
-        5225340029220276,
-        4566807861846345,
-        4348972355614015,
-        5091172229325985,
-        2364454660899646,
-        3588126012465846,
-        3494817041611333,
-        2516215586063313,
-        5164890512935593,
-        4146797508357430,
-        4924002037990346,
-        5465017321544218,
-        2589837902925859,
-        4118071154699830,
-        2865895719963593,
-        2179752009120415,
-        5049450517224343,
-        3565154782213278,
-        5094456939191970,
-        5069228033223606,
-        3197842198552736,
-        4643648585463071,
-        2558010048778928,
-        2854807723293885,
-        4461243336613664,
-        3308978233872437,
-        5423216284235821,
-        5071453901868744,
-        3668397206333757,
-        5015278682770474,
-        2501919519684439,
-        2896563933926209,
-        4051159322060986,
-        2691052430239280,
-        5176955611493545,
-        4520617098141111,
-        4210435903648449,
-        5051592092554258,
-        2645926819160516,
-        3428700316360763,
-        3621242759279660,
-        2235848173381165,
-        5339696486928408,
-        4205089205315799,
-        4714013838867888,
-        5713494199652920,
-        2836111998102226,
-        4013626945301295,
-        3384854066500675,
-        2261116138006458,
-        5293536730274333,
-        3787256263800103,
-        5198894841402549,
-        5414455624904480,
-        3061509198896670,
-        4616154755756709,
-        2761419699786290,
-        2411723864916917,
-        4590976850583196,
-        3317769898361383,
-        5156043011221913,
-        4884535716266820,
-        3538646781060436,
-        4867942245600044,
-        2275429788296512,
-        2803132020152348,
-        4135799839516194,
-        2843891123431108,
-        5496899804572969,
-        4894428638667555,
-        4099386170077253,
-        5180213747522864,
-        2509597577858484,
-        3313270653968169,
-        3688308942696614,
-        2628373556456138,
-        5328706739486774,
-        4319434522682966,
-        4555700270463003,
-        5373750340892579,
-        3007633530063838,
-        3881710112991512,
-        3094580851374123,
-        2524997318318039,
-        5026369228099246,
-        3844424561914141,
-        5006488225385513,
-        5139583757880885,
-        2753650238610221,
-        4365466505835306,
-        3075886333173068,
-        2506289380443039,
-        4813063033577490,
-        3398037468937901,
-        5057087233150998,
-        5262751207704127,
-        3425420302673075,
-        4944898531001905,
-        2569000332568914,
-        2842709472038572,
-        4356793894430240,
-        2761437952677710,
-        5303384684077613,
-        4973598844312885,
-        3964139526483415,
-        5106547273897128,
-        2293003182951248,
-        3292373892323384,
-        3803747597282714,
-        2636074969553097,
-        5484821149632285,
-        4461256490673604,
-        4606269083284773,
-        5580445508579247,
-        2453513492014239,
-        3727772043044645,
-        3532187550878394,
-        2719610606950950,
-        5170386594943899,
-        3975287786106823,
-        4949313487176871,
-        5466124215681203,
-        2792130728742969,
-        4828367610713775,
-        2407356553379669,
-        3186821849534528,
-        3937884928469915,
-        2866967042409522,
-        5218743898977843,
-        4580001330291019,
-        4363265872426429,
-        5084574756906274,
-        2364454124160574,
-        3573832898175541,
-        3482722413836872,
-        2516216257150671,
-        5153896201964201,
-        4164389157530935,
-        4936096665765063,
-        5462817895635867,
-        2597533947449635,
-        4105976661011893,
-        2851601934584907,
-        2175354499348382,
-        5036257048779799,
-        3578348653442078,
-        5099954899984672,
-        5072525762800824,
-        3208836778090783,
-        4628255690978463,
-        2547014798283441,
-        2849310836112059,
-        4449149111361441,
-        3315575437856437,
-        5423216955325611,
-        5081348701212362,
-        3682690320623931,
-        5002084409019434,
-        2495321778829272,
-        2885569622823486,
-        4040164608436541,
-        2696550256943920,
-        5171458858661288,
-        4530512165920184,
-        4225828663784255,
-        5043895376942226,
-        2643727259034564,
-        3414407336157113,
-        3609148265591981,
-        2236948221878060,
-        5329801553367064,
-        4218282808109272,
-        4727207844052527,
-        5710194993550010,
-        2839409727679697,
-        4001532720048814,
-        3376057705043014,
-        2257818274079801,
-        5278144372791837,
-        3797151734363304,
-        5207691202729651,
-        5417753622917153,
-        3070304755179166,
-        4598562703929893,
-        2751523826700851,
-        2404028088697395,
-        4577783247920796,
-        3326565991514535,
-        5157142925504536,
-        4891131980727239,
-        3552939895481682,
-        4854747971848876,
-        2267732804249026,
-        2793236952241947,
-        4125904503301795,
-        2849389084222659,
-        5492502429281960,
-        4908721618739876,
-        4118077465096387,
-        5170317740088625,
-        2506298506104756,
-        3300077185392424,
-        3675115071598759,
-        2630573116581321,
-        5318812074360886,
-        4332628125345240,
-        4567794764150938,
-        5369351757510820,
-        3008732236516958,
-        3866317352855703,
-        3080287200213165,
-        2522799100236885,
-        5014275539717806,
-        3858717810422045,
-        5015284452625832,
-        5140682464202807,
-        2764644683930669,
-        4351173123109546,
-        3065990326000974,
-        2500792493261214,
-        4798770053374099,
-        3407933073587757,
-        5059286658930197,
-        5270446983792321,
-        3438613905466674,
-        4929505368213041,
-        2560203702675796,
-        2833913915755818,
-        4339202245256737,
-        2770234448483790,
-        5300086954632236,
-        4986792312757559,
-        3976233751735892,
-        5096651400811689,
-        2289704111197393,
-        3282478824544182,
-        3790553726184859,
-        2638274529809352,
-        5476025727698845,
-        4475549470745926,
-        4623861000762659,
-        5573847901810736,
-        2455711978399775,
-        3712379282777764,
-        3522291812010812,
-        2718511632192677,
-        5158292772344732,
-        3989581034614728,
-        4959209091696038,
-        5466123544592949,
-        2799826639180217,
-        4818471737497264,
-        2401858324152278,
-        3176926915841854,
-        3925790568999836,
-        2869166468448177,
-        5212147768866611,
-        4593194798866637,
-        4378658766779835,
-        5077977284355363,
-        2365553098918334,
-        3559539783885235,
-        3470627785931467,
-        2516217062455885,
-        5144001402620585,
-        4180881295076664,
-        4949290939385156,
-        5460618469596572,
-        2604130480476835,
-        4092782789914036,
-        2838407526616141,
-        2170956989576221,
-        5021964068576280,
-        3593741547795487,
-        5104353214800927,
-        5076923004005818,
-        3218731980087710,
-        4612862662407327,
-        2537118925198002,
-        2843814083147961,
-        4437055020195747,
-        3322172641971637,
-        5423217626546474,
-        5091243366469453,
-        3696983435045305,
-        4988890135268267,
-        2488724172191834,
-        2874575311720892,
-        4028070248966463,
-        2702048217735343,
-        5165962105960103,
-        4541506745457978,
-        4240122046510013,
-        5035099015484563,
-        2641527564691012,
-        3400114356084535,
-        3598153283531951,
-        2239147647784875,
-        5319906754023448,
-        4230377033361498,
-        4739302471958189,
-        5705796275950524,
-        2842707591606097,
-        3989438360578605,
-        3367261477803080,
-        2255619921911863,
-        5263851526937118,
-        3808146716423208,
-        5215388186646577,
-        5421051486712098,
-        3081299334717213,
-        4582070297948708,
-        2740528576336437,
-        2397431689887793,
-        4565689156886301,
-        3335362084536615,
-        5157143462376984,
-        4898827756946377,
-        3567232875554256,
-        4842653209725613,
-        2260035685983683,
-        2783342018549402,
-        4114909789677221,
-        2855986422555203,
-        5487005676449831,
-        4923014598812325,
-        4136768625897665,
-        5160421732785459,
-        2504099080196532,
-        3287983094357670,
-        3661921066283305,
-        2631673299296455,
-        5310016920862902,
-        4345821728007642,
-        4579889257707801,
-        5363853796719013,
-        3009831077056733,
-        3850924726937751,
-        3065993683269806,
-        2521700393914450,
-        5003281228746415,
-        3873011193278622,
-        5024080813952678,
-        5141781304742329,
-        2775639129250988,
-        4337979117793961,
-        3057193830325456,
-        2495295471861533,
-        4784476939083923,
-        3418928189865390,
-        5060386573212820,
-        5278142760011460,
-        3451807508129201,
-        4914112205424049,
-        2552506584410453,
-        2826218005449769,
-        4322710107711138,
-        2779030809941069,
-        5296789090838059,
-        4999985646984505,
-        3988328111205969,
-        5085656016098474,
-        2285305393598033,
-        3271484379223860,
-        3777359855087133,
-        2641573601562439,
-        5467230440114205,
-        4489842585167176,
-        4641452918371618,
-        5567250295173170,
-        2457910599003039,
-        3695887145232035,
-        3513495584770878,
-        2717412657303332,
-        5147298327155612,
-        4003874283253577,
-        4969104830432932,
-        5466122873504695,
-        2808622061245112,
-        4808575730194097,
-        2396360094925015,
-        3168131493776956,
-        3913696209529885,
-        2873564917611312,
-        5205551638624179,
-        4606388267311311,
-        4394051661133369,
-        5071379811935781,
-        2366651939458366,
-        3546346181091761,
-        3458533158025933,
-        2517317245039947,
-        5134106737494698,
-        4198472944381112,
-        4961385701508674,
-        5459518421098397,
-        2611826525131682,
-        4080688430443827,
-        2824113741237328,
-        2167658991431836,
-        5008770600131608,
-        3608034930652063,
-        5109851041244958,
-        5080220867800765,
-        3229726559625758,
-        4597469633836063,
-        2526123540484787,
-        2838317195966007,
-        4426060440788900,
-        3329869357583541,
-        5423218297636009,
-        5101138165813071,
-        3712376195181112,
-        4975695861517228,
-        2482126431336666,
-        2863581000618170,
-        4017075535210946,
-        2707546044440110,
-        5160465353127719,
-        4551401679019323,
-        4255514940863419,
-        5027402299872531,
-        2640427516192964,
-        3386920753290933,
-        3586058789975345,
-        2241347207909546,
-        5308912308834456,
-        4242471258613724,
-        4751397099732779,
-        5702497069978687,
-        2847104967029200,
-        3977344000977324,
-        3357365604848586,
-        2253421569612725,
-        5249558681082398,
-        3818042052637608,
-        5223085036476975,
-        5424349484855843,
-        3091194402496413,
-        4564478380339748,
-        2729533191623222,
-        2391934936923695,
-        4553595065720606,
-        3344158177689639,
-        5157143865031575,
-        4905424021406796,
-        3580426478216782,
-        4829458935843502,
-        2252338701805123,
-        2773446950639129,
-        4105014453462822,
-        2861484383346626,
-        5482608435245351,
-        4937307579015846,
-        4154360409289022,
-        5150525725482292,
-        2500800008311860,
-        3274789625781797,
-        3648727195185450,
-        2633872859421510,
-        5301221901582646,
-        4359015330800988,
-        4591983751395736,
-        5359455213337254,
-        3010929917596636,
-        3835531966670998,
-        3051700032108720,
-        2520601687460944,
-        4992286917643952,
-        3888403953414302,
-        5031777529434149,
-        5143979522691899,
-        2786633708657963,
-        4324785112478249,
-        3047297957240018,
-        2490898096307356,
-        4770183959011476,
-        3428823660428589,
-        5061486487495443,
-        5286937913509574,
-        3465001110922672,
-        4898719042635186,
-        2543710088735190,
-        2818522095012647,
-        4306217970165412,
-        2787827171529548,
-        5292391849764778,
-        5013178981211323,
-        3999322959048399,
-        5074660631385259,
-        2282006187626450,
-        3261589311444530,
-        3764165983989278,
-        2644872673315397,
-        5459534664026269,
-        4504135565239497,
-        4659044835849633,
-        5560652688535732,
-        2460109085519519,
-        3680494519313954,
-        3504699357530944,
-        2716313682544931,
-        5136304016053148,
-        4018167665979210,
-        4979000569169827,
-        5466122202416441,
-        2817417617396663,
-        4797580345480883,
-        2390861999784407,
-        3159336206060858,
-        3901601850059806,
-        2876863855277743,
-        5198955508381747,
-        4619581735755984,
-        4408345177945655,
-        5063682962106022,
-        2366651402588349,
-        3533152578429232,
-        3446438529991888,
-        2517317916127177,
-        5123112426523435,
-        4216064727772345,
-        4973480463500991,
-        5457318995190174,
-        2619522569786530,
-        4068594070842547,
-        2810919467617362,
-        2165460504914971,
-        4994477620059161,
-        3622328313377695,
-        5114249490410013,
-        5084618109136831,
-        3240721139163805,
-        4583176116892704,
-        2515128155771572,
-        2833919954760757,
-        4413966349754405,
-        3336466561698612,
-        5422119322880040,
-        5111032830938962,
-        3726669309471286,
-        4963601099393965,
-        2475528824699227,
-        2853686067056568,
-        4004981175740996,
-        2714143382772781,
-        5153869088667559,
-        4562396258426173,
-        4269808323458105,
-        5019705449911572,
-        2639327467695044,
-        3372627773218356,
-        3573964162069810,
-        2244646145575465,
-        5299017375273112,
-        4255664861407197,
-        4762392215879594,
-        5699197864006977,
-        2850402830955471,
-        3965249775724971,
-        3348569243390924,
-        2251223217313459,
-        5234166189251231,
-        3829037034828712,
-        5229682374548526,
-        5427647348650789,
-        3101089604624412,
-        4546886462730661,
-        2718537806910007,
-        2385338538245165,
-        4540401463058208,
-        3354053782339494,
-        5157144402034839,
-        4913119797494990,
-        3594719592638155,
-        4816264662092335,
-        2243542206129860,
-        2763552016946456,
-        4094019739838248,
-        2868081721679296,
-        5477111682544167,
-        4951600559088295,
-        4173051704308028,
-        5140629718179126,
-        2498600448186036,
-        3261596022988196,
-        3634433678242092,
-        2637171931174468,
-        5292426748215607,
-        4372208933463389,
-        4602978733324695,
-        5355056764042152,
-        3012028623918683,
-        3821238718162966,
-        3036306869451057,
-        2519502981138381,
-        4981292606672562,
-        3903796713549854,
-        5039474379133347,
-        5145078363231550,
-        2798727665606058,
-        4310491729752617,
-        3037401950067924,
-        2486500586535451,
-        4755890844721301,
-        3438719265078445,
-        5062586401778067,
-        5294633689597769,
-        3478194713585198,
-        4883325745628595,
-        2534913458842071,
-        2810826184575398,
-        4289725832619685,
-        2796623532986827,
-        5289094120188202,
-        5026372449787068,
-        4011417184300876,
-        5064764758168748,
-        2277607604244946,
-        3250594866124208,
-        3750972112891551,
-        2648171745199555,
-        5450739242092829,
-        4518428679529674,
-        4675537241830816,
-        5554055216116022,
-        2463407217750559,
-        3665101893264930,
-        3494803753012162,
-        2716314219414178,
-        5124210059236253,
-        4032460914486986,
-        4987796796410018,
-        5467220908738235,
-        2826213039461558,
-        4788783984023220,
-        2386463282185047,
-        3150540783995960,
-        3889507490589855,
-        2881262170223278,
-        5192359378139187,
-        4633874715959378,
-        4423738072299188,
-        5057085489555239,
-        2367750243128509,
-        3518859464007855,
-        3433244390458578,
-        2519517610469958,
-        5113217627179820,
-        4233656376945849,
-        4985575225493437,
-        5456218946691999,
-        2628318125938081,
-        4056499711372339,
-        2796625682238675,
-        2163262018397978,
-        4981284151614490,
-        3636621696103199,
-        5118647805226396,
-        5087915838714049,
-        3252815230198428,
-        4567783088321568,
-        2504132771058357,
-        2829522579206579,
-        4402971636129831,
-        3344163277310515,
-        5421020482341800,
-        5122027142041428,
-        3740962557979316,
-        4950406825511854,
-        2470030595471963,
-        2842691755953974,
-        3993986327898823,
-        2720740720974252,
-        5148372335835175,
-        4573390703746366,
-        4285201352029239,
-        5012008734299541,
-        2638227284979395,
-        3359434304642483,
-        3561869668382132,
-        2247945083110312,
-        5289122575929497,
-        4268858464069469,
-        4774486843785256,
-        5695898658035268,
-        2854800206378573,
-        3953155416254763,
-        3338673504523214,
-        2250124376772913,
-        5219873343396512,
-        3840031882670888,
-        5237379358465580,
-        5430945346663462,
-        3112084184162459,
-        4529294545121701,
-        2708642068042296,
-        2379841651063340,
-        4528307372023585,
-        3362849875492646,
-        5157144804689302,
-        4920815573714129,
-        3610112218556233,
-        4804169899969072,
-        2235845222082372,
-        2754756460663831,
-        4084124403492777,
-        2875778571639743,
-        5472714307121959,
-        4965893539160744,
-        4190643487699258,
-        5131833356590520,
-        2496401022278068,
-        3249501931953443,
-        3621239807144365,
-        2639371625517378,
-        5282532083089720,
-        4385402536125662,
-        4615073227012630,
-        5350658314878122,
-        3014226976086362,
-        3805845958027286,
-        3022013352507698,
-        2518404274684746,
-        4970298429918899,
-        3918090096406558,
-        5047171094745890,
-        5146177069684416,
-        2810821622554153,
-        4297297724305833,
-        3028605454392533,
-        2482103076763418,
-        4741597730300053,
-        3449714381487149,
-        5062586804432787,
-        5303428977444683,
-        3492487828006573,
-        4867932582839604,
-        2527216340576856,
-        2804229785765924,
-        4273233695074086,
-        2806519271985226,
-        5284696878983722,
-        5039565784014014,
-        4023511543771081,
-        5053769507673262,
-        2274308398142417,
-        3240699932562607,
-        3737778241793696,
-        2652570328580417,
-        5441943954376990,
-        4532721659733195,
-        4693129159308830,
-        5547457609478584,
-        2466705215894814,
-        3648609755719073,
-        3484908014144452,
-        2716314621934497,
-        5113215748264862,
-        4047853674622539,
-        4996593023519137,
-        5467220237649981,
-        2835008461526325,
-        4778888110806710,
-        2380965187175511,
-        3142844873689910,
-        3876313619492000,
-        2885660619517613,
-        5184663602051252,
-        4647068184404051,
-        4438031589242674,
-        5051587528763305,
-        2369948595427388,
-        3505665995563055,
-        3421149762684245,
-        2520617793185092,
-        5103322962053933,
-        4250148514491449,
-        4997669987485883,
-        5455119032411680,
-        2636014036375200,
-        4044405486119987,
-        2782331762642133,
-        2161063531880857,
-        4968090683038747,
-        3652014590587678,
-        5121946742763804,
-        5092313214136771,
-        3263809809736475,
-        4552390059750305,
-        2494237032190773,
-        2825125203652273,
-        4390877544964136,
-        3351859993053490,
-        5419921641934504,
-        5131921807167318,
-        3756355184028338,
-        4938312063388464,
-        2463432988703579,
-        2832796956479028,
-        3981891968428873,
-        2727338059306923,
-        5141776071506088,
-        4584385283153087,
-        4299494734754996,
-        5004311884469653,
-        2637127236481603,
-        3346240701980082,
-        3549775174694326,
-        2251244020776486,
-        5279227642368154,
-        4280952689321822,
-        4785481959932199,
-        5692599452063558,
-        2860297093560395,
-        3941061191002283,
-        3328777631568848,
-        2249025536101295,
-        5205580497541794,
-        3851026730513064,
-        5243976830885931,
-        5435342722086055,
-        3123078763700506,
-        4511702627512742,
-        2697646683329208,
-        2374344898099114,
-        4516213280858018,
-        3372745480142501,
-        5156045829933462,
-        4928511215584595,
-        3624405332846406,
-        4790975626218034,
-        2228148103817284,
-        2745960904512406,
-        4073129555650603,
-        2882375909841341,
-        5467217554420775,
-        4980186519233065,
-        4209334782587319,
-        5121937349287354,
-        2494201462152371,
-        3237407975005347,
-        3608045801828783,
-        2642670697401408,
-        5273737063809465,
-        4399695516329182,
-        4626068343159445,
-        5346259731496491,
-        3016425328385112,
-        3790453331978134,
-        3006620189718836,
-        2518405079989960,
-        4958204607319861,
-        3933482856542238,
-        5053768432817441,
-        5148375421851714,
-        2822915579502376,
-        4284103718990250,
-        3018709447089366,
-        2478805078619033,
-        4727304750227734,
-        3460709363547052,
-        5062587207087506,
-        5311124619315149,
-        3505681430668971,
-        4852539419919670,
-        2518419710683736,
-        2796533875328803,
-        4256741557397288,
-        2816415145201480,
-        5280299637910314,
-        5052759118240959,
-        4034506391613510,
-        5043873634587823,
-        2272108703798865,
-        3231904376280110,
-        3723484724850465,
-        2656968912092479,
-        5433148666661150,
-        4547014639805516,
-        4709621699507741,
-        5541959514337850,
-        2470003348125726,
-        3633217129670049,
-        3476111786904518,
-        2717414670431264,
-        5102221303075743,
-        4062146923261515,
-        5005389250628256,
-        5468319078189504,
-        2843803883460148,
-        4768992237721272,
-        2376566469576278,
-        3134049451625013,
-        3864219260022049,
-        2890059068681003,
-        5178067471808822,
-        4661361030258771,
-        4452324971837361,
-        5044990056343723,
-        2371047570185147,
-        3492472392900527,
-        3407955623150935,
-        2522817487527873,
-        5093428162579247,
-        4267740163796025,
-        5008665372199353,
-        5452919472285858,
-        2644809592657824,
-        4032311126649780,
-        2768037977263318,
-        2158865045363608,
-        4953797702966428,
-        3667407484941086,
-        5126345057580187,
-        5096710455472837,
-        3275903900771226,
-        4538096677024674,
-        2483241647477557,
-        2820727962446895,
-        4379882831339690,
-        3359556574447665,
-        5417723289768360,
-        5142916118138712,
-        3770648298318640,
-        4925117789637426,
-        2456835247848538,
-        2824001534545203,
-        3970897120586572,
-        2735034909267370,
-        5135179807045929,
-        4595379728342207,
-        4313788117480754,
-        4997714680354326,
-        2636027053766081,
-        3333047233404209,
-        3537680546788919,
-        2254542958311589,
-        5269332708806810,
-        4294146292115166,
-        4796477210296741,
-        5689300246091849,
-        2864694334765642,
-        3930066343028908,
-        3319981270111185,
-        2249026207188398,
-        5191287517469347,
-        3862021712704167,
-        5250574168957610,
-        5438640586012073,
-        3134073343107482,
-        4494110575685927,
-        2686651298615993,
-        2369947522544808,
-        4504119189823395,
-        3382641084923300,
-        5154946720959894,
-        4936206991672788,
-        3638698447267780,
-        4778880998312371,
-        2221550631397572,
-        2737165482447510,
-        4063234219436076,
-        2890072894019644,
-        5461720801588520,
-        4995579011064361,
-        4226926700196277,
-        5112041341984189,
-        2492001902026931,
-        3225313883970594,
-        3594851796644400,
-        2647069280782141,
-        5264941910311355,
-        4412889118991455,
-        4637063325088533,
-        5341861282332461,
-        3018623546334934,
-        3776160083470230,
-        2992326538557749,
-        2519505396922821,
-        4948309807845175,
-        3948875616677790,
-        5061465282516641,
-        5150573639801412,
-        2835009670537127,
-        4270909847892267,
-        3008813439786199,
-        2475507080605720,
-        4713011635937559,
-        3471704345738027,
-        5062587609741970,
-        5319919907030991,
-        3519974544959274,
-        4837146257130680,
-        2510722592418520,
-        2789937342432674,
-        4240249285633961,
-        2826311018417734,
-        5275902396705963,
-        5067052098313408,
-        4046600751083716,
-        5033977761502385,
-        2268809632045264,
-        3222009442587437,
-        3710290853752610,
-        2661367361255741,
-        5424353244727711,
-        4561307754095692,
-        4726114105357980,
-        5535361907700412,
-        2473301346269981,
-        3617824369534241,
-        3466216048167879,
-        2717415073082527,
-        5091226857886624,
-        4076440171769290,
-        5014185477737375,
-        5468318407101250,
-        2853698817152818,
-        4759096364635963,
-        2372167751845845,
-        3126353541187892,
-        3852124900551970,
-        2895556895385642,
-        5170371830069559,
-        4674554498703316,
-        4466618488780719,
-        5038392583924012,
-        2373245922353081,
-        3479278790106927,
-        3395860995245528,
-        2525017182001727,
-        5083533363235633,
-        4286431324597177,
-        5020760134191800,
-        5451819558005411,
-        2653605148940319,
-        4020216767048501,
-        2754843569294551,
-        2157765936387223,
-        4940604234521757,
-        3681700733579933,
-        5129643995117723,
-        5102207208305607,
-        3287997991937049,
-        4522703648322467,
-        2472246262764341,
-        2817430098520366,
-        4368888251932843,
-        3367253290190640,
-        5416624583447592,
-        5153910295023449,
-        3786041058454318,
-        4913023027514164,
-        2451337152839001,
-        2814106735070258,
-        3958802761116622,
-        2741632113382440,
-        5129683188431274,
-        4606374173662400,
-        4328081500075313,
-        4990017830524567,
-        2636026516896192,
-        3319853764959409,
-        3525586053232184,
-        2258941407605667,
-        5259437909463195,
-        4307339894777437,
-        4807472326574628,
-        5686001040120140,
-        2870191221947463,
-        3917972117776428,
-        3310085397025746,
-        2249026878144428,
-        5176994671614628,
-        3873016560546343,
-        5256072129619114,
-        5443038095652522,
-        3146167434273305,
-        4477618169573672,
-        2675655913902777,
-        2365550146990631,
-        4493124610416549,
-        3392536689573156,
-        5153847746334998,
-        4943902767891926,
-        3654090938968129,
-        4766786236058037,
-        2213853513001411,
-        2728369926164885,
-        4052239505811630,
-        2897769743980090,
-        5456224048756137,
-        5009871991136809,
-        4245617995215411,
-        5103244846308927,
-        2490901853398066,
-        3213219927022498,
-        3580558413918769,
-        2650368352666299,
-        5255047245054397,
-        4426082721653855,
-        4648058441366420,
-        5338562210578606,
-        3020821898502612,
-        3761866834962198,
-        2976933375900085,
-        2519506202227906,
-        4937315496873785,
-        3964268376944541,
-        5068062620719264,
-        5152771991968710,
-        2848203139112997,
-        4257715842576684,
-        2998917566700759,
-        2472209082461207,
-        4699818033275160,
-        3482699462015658,
-        5062588012527506,
-        5328715060660304,
-        3534267659380648,
-        4821753094341818,
-        2501925962525527,
-        2784440455250849,
-        4223757148088235,
-        2836206757285060,
-        5271505155501355,
-        5080245432671424,
-        4058695110553793,
-        5022982376658099,
-        2265510426074063,
-        3213214020653741,
-        3697096982785827,
-        2665765944767803,
-        5415557957011872,
-        4576700245795788,
-        4741506999711515,
-        5528764435280702,
-        2476599344414236,
-        3603531255243937,
-        3456320309300296,
-        2719614633207069,
-        5080232546784161,
-        4091832931904969,
-        5022981839195422,
-        5469417113554116,
-        2863593750845488,
-        4750300003047229,
-        2366669656836563,
-        3118657630881844,
-        3840030541082019,
-        2899955344680104,
-        5163775699827001,
-        4688847478906836,
-        4480912005593133,
-        5032894757218862,
-        2375444408869688,
-        3467184699072303,
-        3382666721494490,
-        2528316387972412,
-        5073638563892019,
-        4304022973770680,
-        5031755518774199,
-        5450719509507364,
-        2663500082632990,
-        4008122407578294,
-        2740549784046936,
-        2156666961497366,
-        4927410766077087,
-        3697093627933341,
-        5132942932524187,
-        5106604449510472,
-        3300092083102872,
-        4508410131378980,
-        2461250878051253,
-        2814132234593708,
-        4356794026680621,
-        3376049517430319,
-        5414426231412265,
-        5163804960149338,
-        3801433684372396,
-        4899828753632054,
-        2445838923611736,
-        2805311447223089,
-        3947807913274448,
-        2750428474839591,
-        5123086923970987,
-        4617368753069248,
-        4342375017018799,
-        4983420626540312,
-        2634926334180671,
-        3306660296383537,
-        3513491559544505,
-        2264439368527650,
-        5248443464274204,
-        4320533497439837,
-        4818467442721572,
-        5683801345776334,
-        2875688108998213,
-        3905877892523949,
-        3300189658289107,
-        2249027415013674,
-        5162701691411110,
-        3884011408388646,
-        5262669602039594,
-        5446335959447467,
-        3157162013811352,
-        4460026251964585,
-        2664660529189561,
-        2362252283063974,
-        4481030519382054,
-        3402432160136355,
-        5152748771579030,
-        4951598409762391,
-        3668384053258303,
-        4753591962307000,
-        2206156528954051,
-        2720673881510037,
-        4042344169597231,
-        2905466593809592,
-        5450727295923754,
-        5024164971209258,
-        4263209778606642,
-        5094448350502466,
-        2489801804900529,
-        3202225347615522,
-        3567364408603314,
-        2654766936047161,
-        5246252091556287,
-        4440375701726174,
-        4657953911667731,
-        5334163761283504,
-        3024119628211409,
-        3747573720540951,
-        2961540347328950,
-        2520606519160768,
-        4926321185902396,
-        3979661137080221,
-        5073560447163040,
-        5153870698290504,
-        2861396607688868,
-        4244521971478702,
-        2989021559528663,
-        2470010595944343,
-        4685524918853913,
-        3493694444206633,
-        5062588415181970,
-        5337510348376146,
-        3547461262043047,
-        4807459443180732,
-        2494228844260438,
-        2777844056441376,
-        4207265010542508,
-        2847202142129090,
-        5267107914427948,
-        5093438766898241,
-        4069689958396223,
-        5013086503572661,
-        2263310731730637,
-        3203318952743340,
-        3683903111688100,
-        2671263905558969,
-        5406762669427105,
-        4590993225999308,
-        4757999539779355,
-        5523266340271169,
-        2480996854055068,
-        3588138629194914,
-        3446424704650313,
-        2720714547486108,
-        5069238101595171,
-        4107225692171592,
-        5030678554676766,
-        5470515954093638,
-        2873488818755759,
-        4740404129961791,
-        2363370450865106,
-        3110961854662324,
-        3827936181611940,
-        2906552682881575,
-        5156080057956667,
-        4702040813133779,
-        4495205522536620,
-        5026297284799152,
-        2378742272665270,
-        3453991230496432,
-        3369472582092251,
-        2531615459725370,
-        5063743764548405,
-        4321614488726455,
-        5041651257642166,
-        5450719106854821,
-        2672295638784541,
-        3997127559735991,
-        2726255998668120,
-        2156667498366229,
-        4914217163283616,
-        3712486522286620,
-        5136241870061723,
-        5111001690846538,
-        3312186174137496,
-        4493017237025573,
-        2451355004965813,
-        2811933882426027,
-        4345799447142702,
-        3383746098955565,
-        5413327390873642,
-        5174799271120731,
-        3815726932880299,
-        4887733991508664,
-        2440340694253527,
-        2796516025158193,
-        3935713553804498,
-        2758125324800166,
-        5116490659510828,
-        4628363198258368,
-        4356668399744558,
-        4975723776579481,
-        2634925663093181,
-        3294566205348786,
-        3501396931638970,
-        2268837817821857,
-        5238548530712862,
-        4333727100102108,
-        4828363181458339,
-        5680502139804624,
-        2881184861962307,
-        3894883044681519,
-        3290293785203667,
-        2250127597728425,
-        5148408845556519,
-        3895006390579621,
-        5268167562701226,
-        5450733469218860,
-        3169255970628375,
-        4443533845983403,
-        2653665278694200,
-        2357854907640741,
-        4468936293998631,
-        3413427276413986,
-        5151649796822807,
-        4960393697609304,
-        3683776679176380,
-        4741497200183610,
-        2199559056534466,
-        2712977836855189,
-        4031349321754928,
-        2914262821180214,
-        5445230543222443,
-        5039557462909482,
-        4280801561998000,
-        5084552477417028,
-        2488701890620720,
-        3190131256449698,
-        3554170403287731,
-        2659165519559223,
-        5237456938058178,
-        4453569170301917,
-        4668949027945619,
-        5330864689529650,
-        3026317980378959,
-        3732180960405271,
-        2947246696167862,
-        2522806213503677,
-        4915326874799934,
-        3995053897215772,
-        5080157785234592,
-        5157168427998922,
-        2874590076264611,
-        4231327966032047,
-        2978026040597719,
-        2467812109427350,
-        4672331316191642,
-        3504689426266536,
-        5062588952053907,
-        5346305501874259,
-        3561754376333349,
-        4792066280520382,
-        2486531725995221,
-        2772347035041824,
-        4190772738779181,
-        2857097881127616,
-        5262710673223342,
-        5107731612752961,
-        4081784317866428,
-        5003190630487223,
-        2261111037256139,
-        3194523530809645,
-        3669609594744740,
-        2676762000698935,
-        5397967247362594,
-        4605286206071756,
-        4774491945629594,
-        5516668733633731,
-        2485394498044699,
-        3573845514904610,
-        3436528965913674,
-        2722914107741851,
-        5058243656406052,
-        4121518806461767,
-        5038375270158238,
-        5471614794633159,
-        2884483263945133,
-        4731607768504130,
-        2358971733266000,
-        3104365455984052,
-        3815841822273060,
-        2912050509586213,
-        5149483927714237,
-        4716333793206099,
-        4508399527852331,
-        5020799324007345,
-        2380940624964149,
-        3441897139461681,
-        3356278442559068,
-        2534914665827128,
-        5053848965073719,
-        4339206138030902,
-        5052646642224566,
-        5449619058356646,
-        2682190572477084,
-        3985033334483513,
-        2711962079071576,
-        2156667901017237,
-        4901023694838945,
-        3728978794181147,
-        5138441295971484,
-        5116498443679307,
-        3324280399521047,
-        4478723720082215,
-        2440359620252724,
-        2808636018499371,
-        4334804733518256,
-        3392542326195244,
-        5411129038707243,
-        5185793447874396,
-        3831119558798377,
-        4875639229385402,
-        2434842599244117,
-        2787720737441969,
-        3924718705962196,
-        2765822040543012,
-        5110993906678318,
-        4639357643447359,
-        4370961916556844,
-        4969126438377498,
-        2634925126223291,
-        3281372736772915,
-        3489302437951163,
-        2274335778744096,
-        5228653731369247,
-        4346920702895578,
-        4839358431954083,
-        5677202933701843,
-        2886681749144001,
-        3883888330925872,
-        3279298400490451,
-        2251227646225319,
-        5134115865484073,
-        3907100750049572,
-        5273665523493930,
-        5455130844641580,
-        3181350061794198,
-        4425941928374445,
-        2642669893980984,
-        2354557043714084,
-        4456842202964009,
-        3423322746977185,
-        5149451176352151,
-        4968089473697497,
-        3699169305225530,
-        4729402572278076,
-        2191861938138304,
-        2705281926549141,
-        4021453985540530,
-        2923059182768564,
-        5438634278762284,
-        5053850308764074,
-        4298393479475887,
-        5075755981741767,
-        2487601842123182,
-        3179136811260451,
-        3539877020562100,
-        2664663480350261,
-        5227562407150020,
-        4467862284591964,
-        4678844632464659,
-        5326466240365747,
-        3029615709956684,
-        3717887711897240,
-        2931853533378998,
-        2523906530436539,
-        4905432075456321,
-        4010446657482524,
-        5085655611809440,
-        5159366780166091,
-        2887783544840481,
-        4218134094934065,
-        2968130033294551,
-        2465613623041429,
-        4658038336119195,
-        3516783920085287,
-        5061489843080211,
-        5355100655503572,
-        3577147002382372,
-        4776673117600449,
-        2478834607598932,
-        2766850147991200,
-        4174280601233455,
-        2868093131753917,
-        5257213920390959,
-        5120924946979905,
-        4093878677205563,
-        4993294757270841,
-        2258911342912842,
-        3186827620372525,
-        3656415723647013,
-        2683359473249077,
-        5389171959646756,
-        4620678697771851,
-        4789884974200729,
-        5511170638492997,
-        2489792007816474,
-        3558452888986659,
-        3425533715418186,
-        2725113533648794,
-        5047249345434534,
-        4136911566597318,
-        5046072119988509,
-        5472713500954953,
-        2895477709265451,
-        4721711895287620,
-        2355672527163598,
-        3097769057174581,
-        3802647951175205,
-        2918647847918756,
-        5141788285712832,
-        4730626639060818,
-        4522693044664618,
-        5015301363084467,
-        2384238488759731,
-        3429803048426930,
-        3344183814653532,
-        2539313383425718,
-        5043954165729977,
-        4356797787204405,
-        5062542515179190,
-        5448519144076326,
-        2693185152015258,
-        3974038486510011,
-        2697668293692887,
-        2156668437754900,
-        4887830226394274,
-        3744371688534555,
-        5140640721750300,
-        5120895684884172,
-        3337474002183574,
-        4464430203138729,
-        2429364235408563,
-        2806437666331562,
-        4323810019893681,
-        3401338419348266,
-        5407831175044012,
-        5196787624759132,
-        3846512318934056,
-        4863544467262140,
-        2429344370017107,
-        2780024827004849,
-        3912624346492245,
-        2774618267913635,
-        5104397642218032,
-        4651451600395327,
-        4385255299282604,
-        4962529234393243,
-        2636023966763449,
-        3269278779955892,
-        3476108298417979,
-        2280933116945310,
-        5218758797676704,
-        4360114305557848,
-        4849254036473250,
-        5675003239357908,
-        2893278147822526,
-        3871793971455666,
-        3269402527405011,
-        2252327828940070,
-        5119823019629354,
-        3918095597891875,
-        5278063972527914,
-        5459528220064173,
-        3194543664456597,
-        4409449656610862,
-        2632774020895543,
-        2352358691415076,
-        4445847623557290,
-        3434317863254815,
-        5148352201595928,
-        4976884627195609,
-        3713462419515704,
-        4717307810023742,
-        2185264465718847,
-        2698685393521941,
-        4010459137698355,
-        2931855544356914,
-        5433137525929902,
-        5069242800464297,
-        4315985262867245,
-        5066959485935305,
-        2486501793625773,
-        3168142231722403,
-        3526683015246644,
-        2670161575490227,
-        5218767253651911,
-        4482155264664410,
-        4688740102765971,
-        5323167168611892,
-        3034013085510857,
-        3704694109234840,
-        2916460370590262,
-        2526106224779449,
-        4894437764484931,
-        4026938929245979,
-        5091153572471072,
-        5161564998115660,
-        2902076524913056,
-        4206039735463987,
-        2958234025991382,
-        2464514513934229,
-        4644844733456795,
-        3527778902145190,
-        5060390734237588,
-        5363895943219412,
-        3591440116672674,
-        4762379466439363,
-        2471137489333842,
-        2762452638219424,
-        4157788329470128,
-        2880187893876923,
-        5252816679186353,
-        5135217792965697,
-        4104873659265721,
-        4983398884185403,
-        2257811160197447,
-        3178032064220974,
-        3642122340921381,
-        2689956945668147,
-        5380376671930917,
-        4634971677844298,
-        4805278002640921,
-        5505672543483335,
-        2495289029216153,
-        3544159774565284,
-        3415637976550475,
-        2727312959555865,
-        5036254900114343,
-        4152304326864068,
-        5052669458059934,
-        5473812341494474,
-        2906472154585770,
-        4712915533829958,
-        2351273809564491,
-        3091172658496310,
-        3790553591705253,
-        2925245186251426,
-        5135192155470146,
-        4744919619264336,
-        4535887049980330,
-        5009803402292660,
-        2387536352686257,
-        3417709091478836,
-        3330989540902620,
-        2543711966806708,
-        5035158878014139,
-        4375488948005684,
-        5072438254047286,
-        5448518607205927,
-        2703080085707801,
-        3961944127039806,
-        2683374374096342,
-        2157768352033556,
-        4875736135228707,
-        3759764448801178,
-        5142840147660061,
-        5126392437847884,
-        3350667604977045,
-        4450136820282026,
-        2419468362323122,
-        2805338825660330,
-        4312815440486962,
-        3410134512370345,
-        5405632957095214,
-        5207781801512795,
-        3861905079069863,
-        4851449705007807,
-        2424945652286800,
-        2771229539288754,
-        3901629498781142,
-        2784514141129889,
-        5097801377757746,
-        4662446045584446,
-        4398449304467243,
-        4955931896060187,
-        2637122807434807,
-        3257184823138870,
-        3464013804861243,
-        2286431077867677,
-        5208863864115361,
-        4373307908220246,
-        4858050263713443,
-        5672803545013974,
-        2899874412414268,
-        3860799257830964,
-        3259506654450770,
-        2254527389064869,
-        5105530039425836,
-        3930189957492898,
-        5283562067538347,
-        5463925595486765,
-        3206637755622420,
-        4391857738870832,
-        2621778636182454,
-        2350160339247139,
-        4433753398304939,
-        3445312845445790,
-        5146153715211801,
-        4985679780824921,
-        3728855045433782,
-        4705213047900481,
-        2178666859081661,
-        2692088860494869,
-        4000563801483827,
-        2940651771596464,
-        5427640773097392,
-        5084635292295593,
-        4333577180476333,
-        5058162990260043,
-        2486501256756139,
-        3157147786533156,
-        3512389498434356,
-        2675659536281393,
-        5209972100153802,
-        4495348733108953,
-        4698635707416083,
-        5319868231075765,
-        3037310815088455,
-        3690400860595737,
-        2901067342019126,
-        2529405430750136,
-        4884542830792517,
-        4042331689381530,
-        5096651399045921,
-        5164862727693005,
-        2916369505116703,
-        4192845730148277,
-        2948338018688340,
-        2463415539175829,
-        4631651130663324,
-        3539873395963940,
-        5059291759481492,
-        5372691096717524,
-        3605733230962849,
-        4746986303650374,
-        2463440371068752,
-        2756955751037472,
-        4141296191924400,
-        2891183278720953,
-        5248419437981747,
-        5149510638820416,
-        4115868507108152,
-        4974602522727741,
-        2255611465854149,
-        3169236642156079,
-        3628928469823526,
-        2696554418218289,
-        5371581249997351,
-        4650364169544392,
-        4820670896994457,
-        5499075071063752,
-        2500786050484632,
-        3529866660275110,
-        3405742237682890,
-        2730611897221913,
-        5026359966553000,
-        4167696952781890,
-        5060366173541406,
-        5474911047816139,
-        2917466599906216,
-        4704119172372425,
-        2347974603593289,
-        3084576259686839,
-        3778459098017445,
-        2931842524453025,
-        5128596025227589,
-        4758112953491151,
-        4549081055164970,
-        5004305441500725,
-        2391933728240559,
-        3405615000444086,
-        3317795401500380,
-        2548110550318771,
-        5025264078670525,
-        4393080462961331,
-        5082334127001911,
-        5447418692925608,
-        2714074665245848,
-        3950949413415104,
-        2669080588717525,
-        2158868266312212,
-        4862542666784036,
-        3776256854782361,
-        5145039573569822,
-        5131889190680652,
-        3363861207639572,
-        4435843303338540,
-        2409572489237809,
-        2803140473492394,
-        4301820726862387,
-        3420030117151143,
-        5403434604928559,
-        5218775978266459,
-        3876198193360038,
-        4839355077102273,
-        2419447423059790,
-        2763533763069363,
-        3889535005093463,
-        2793310368500512,
-        5091205113297460,
-        4674540002401341,
-        4412742821410731,
-        4949334692075932,
-        2638221782192693,
-        3245090866190775,
-        3450819665328059,
-        2293028416200220,
-        5200068442181794,
-        4386501376664788,
-        4867946002450211,
-        5669504339042264,
-        2907570322851513,
-        3849804544075190,
-        3248511269737554,
-        2256726949320869,
-        5091237059353389,
-        3942284316962977,
-        5287960516572332,
-        5468323105258286,
-        3219831358416020,
-        4375365332889522,
-        2610783251469365,
-        2347961852730403,
-        4422758818898220,
-        3456307961723421,
-        5143955228827546,
-        4993375556912985,
-        3744247805569589,
-        4694217931622595,
-        2173168763941180,
-        2685492327467797,
-        3989568953641652,
-        2950547644812718,
-        5421044508637234,
-        5098928138150312,
-        4351168963736492,
-        5050466140430157,
-        2486500719886634,
-        3146153206995109,
-        3498095981491125,
-        2682257143049263,
-        5201176946524621,
-        4509641713312471,
-        4708531311935123,
-        5316569159190838,
-        3041708190642628,
-        3676107612087834,
-        2885674179361334,
-        2532704770938679,
-        4873548519820999,
-        4058823961144985,
-        5102149225489825,
-        5167061079991246,
-        2930662485320350,
-        4179651858919223,
-        2938442011385171,
-        2463416075913877,
-        4617358016373277,
-        3551967889651747,
-        5058192650507541,
-        5381486250215636,
-        3621125991229728,
-        4732692652489288,
-        2455743252803662,
-        2752558375614496,
-        4124803920160945,
-        2903278040975159,
-        5242922685149365,
-        5162703973047231,
-        4127962866578359,
-        4964706649642303,
-        2254511283138883,
-        3161540731850160,
-        3614634953011366,
-        2703151890768559,
-        5362785962281512,
-        4665756661244615,
-        4834964413806745,
-        5493576976054090,
-        2506283071884055,
-        3515573545984807,
-        3394746987318474,
-        2733910834757016,
-        5015365521363882,
-        4183089712917568,
-        5066963511743903,
-        5476009888355660,
-        2929560556723239,
-        4695322810783691,
-        2345774909249863,
-        3077979861008568,
-        3765265226919590,
-        2938439862785696,
-        5120900383357255,
-        4772405933563597,
-        4562275060480682,
-        4998807614795574,
-        2396331237881517,
-        3393520909278264,
-        3303501750339291,
-        2553608779676337,
-        5015369279195839,
-        4411771623762609,
-        5091130488328888,
-        5447418156055208,
-        2725069110566296,
-        3939954565572675,
-        2654786669121108,
-        2161067692349971,
-        4849349064121637,
-        3791649614917912,
-        5147238999479711,
-        5137385943513292,
-        3377054810433044,
-        4421549786395181,
-        2398577104524720,
-        2802041632952362,
-        4290826013237940,
-        3428826344522022,
-        5400136875351857,
-        5229770155020122,
-        3891590953495845,
-        4827260314978883,
-        2415048705460683,
-        2756937364259892,
-        3877440645623512,
-        2803206107367967,
-        5085708360464950,
-        4685534447590332,
-        4425936692508714,
-        4942737353742877,
-        2639320622732979,
-        3234096286783801,
-        3438725171640251,
-        2300725266160540,
-        5190173508620452,
-        4399694979458258,
-        4876742229559331,
-        5667304644698329,
-        2914166587443255,
-        3838809830450488,
-        3238615396652112,
-        2258926509445796,
-        5078043725126446,
-        3954378676432928,
-        5292358965737390,
-        5472720480680878,
-        3233024961078419,
-        4358872926908340,
-        2599787866756148,
-        2345763500431267,
-        4410664593514797,
-        3467302943914396,
-        5141756742574363,
-        5002170710411096,
-        3759640431487540,
-        4682123169368261,
-        2166571291521722,
-        2678895794571670,
-        3979673617427252,
-        2960443383811116,
-        5415547755804724,
-        5114320629850535,
-        4368760881345580,
-        5041669644623823,
-        2486500048930472,
-        3136258273433639,
-        3483802598765492,
-        2687755103971630,
-        5192381793026384,
-        4523934693384788,
-        4718426916585363,
-        5313270221654711,
-        3046105431848001,
-        3662914009425307,
-        2870281016572469,
-        2536003977040566,
-        4863653720477386,
-        4074216721411737,
-        5106547674654754,
-        5170358809568462,
-        2944955465392925,
-        4167557499449145,
-        2928546004082129,
-        2462316966937621,
-        4604164413710877,
-        3564062383470498,
-        5057093675751318,
-        5391380915341524,
-        3635419105519903,
-        4718399135545931,
-        2449145646035404,
-        2748160865842721,
-        4108311782615346,
-        2915372669011509,
-        5238525443944631,
-        5176996818901950,
-        4138957848507446,
-        4954810910643521,
-        2253411100423488,
-        3153844687195314,
-        3601441081913510,
-        2710848874946734,
-        5353990540347946,
-        4680049507230405,
-        4850357442246937,
-        5488078880913355,
-        2512879604911382,
-        3501280431563433,
-        3383751736822985,
-        2738309284051096,
-        5005470587671467,
-        4198482338835390,
-        5073560849815455,
-        5478208106305101,
-        2941654513671333,
-        4686526449326029,
-        2342475703147716,
-        3071383462199098,
-        3753170867449638,
-        2946136712746143,
-        5114304253114570,
-        4786698779418187,
-        4575469199883050,
-        4993309654003767,
-        2400728613435692,
-        3381426952461242,
-        3290307476588378,
-        2559106874685233,
-        5006573991480001,
-        4429363138718383,
-        5101026495632313,
-        5447417619184808,
-        2737163067514391,
-        3928959717730373,
-        2640492749524562,
-        2163267118256659,
-        4837255107304742,
-        3808141886812439,
-        5149438425389344,
-        5142882696477004,
-        3390248413095571,
-        4407256403669551,
-        2388681231308335,
-        2800942792281131,
-        4279831299482293,
-        3438721949171748,
-        5397938523185203,
-        5240764331773785,
-        3906983713631525,
-        4815165552855620,
-        2410649987730505,
-        2749241588171574,
-        3866445797781208,
-        2813101846366494,
-        5079112096004536,
-        4697628404407226,
-        4439130697693227,
-        4937239661386397,
-        2640419463404209,
-        3222002329835708,
-        3425531032106939,
-        2308422250338587,
-        5180278574928037,
-        4413988093748303,
-        4886637968427300,
-        5665104950354393,
-        2921862497749429,
-        3827814982608058,
-        3227620146156623,
-        2262225715416356,
-        5063750745054127,
-        3965373390188575,
-        5296757549120047,
-        5478217367731246,
-        3246218563872018,
-        4342380520927158,
-        2589891993670834,
-        2344664659890852,
-        4399670014108077,
-        3479397437733275,
-        5139558256190108,
-        5010965863909207,
-        3775033057405619,
-        4670028541462727,
-        2161073196381368,
-        2673398773172246,
-        3968678769584949,
-        2970339257027371,
-        5408951491344438,
-        5128613475705127,
-        4386352798823468,
-        5032873148948433,
-        2487599023688615,
-        3126363205523368,
-        3470608593449908,
-        2695452222367405,
-        5183586639528274,
-        4538227807674962,
-        4727223009476627,
-        5309971149900856,
-        3050502807402175,
-        3648620760786332,
-        2854887853783732,
-        2539303183011381,
-        4853758786784971,
-        4090708993175064,
-        5110945989470883,
-        5173656539145678,
-        2960347957224220,
-        4154363628351163,
-        2917550485151183,
-        2462317503806741,
-        4590970676830750,
-        3577256388785952,
-        5055994566777110,
-        5400176068970707,
-        3650811731437983,
-        4704105484253645,
-        2441448527770313,
-        2744862867829666,
-        4091819510851890,
-        2928566942762291,
-        5233028691112121,
-        5191289664756669,
-        4149952696349878,
-        4946014549185986,
-        2253410429335998,
-        3146148776889267,
-        3587147564970150,
-        2718545858993708,
-        5345195252631979,
-        4695441998930499,
-        4864650959190426,
-        5482580785903820,
-        2518376626310805,
-        3486987317273258,
-        3373855997955272,
-        2741608221717527,
-        4994476142482348,
-        4213874964753340,
-        5079058676390176,
-        5479306946975565,
-        2953748470619428,
-        4678829599496142,
-        2340276008804545,
-        3065886709366204,
-        3739976862265125,
-        2953833562706718,
-        5107707988654285,
-        4800991625272905,
-        4588663205067691,
-        4988911204839736,
-        2405125854772138,
-        3370432373054268,
-        3277113337055065,
-        2565704481452976,
-        4997778703764035,
-        4448054299650606,
-        5109822856959291,
-        5447417216532008,
-        2748157646921366,
-        3916865492346824,
-        2626198964145872,
-        2165466544163475,
-        4824061504511271,
-        3824634158575894,
-        5150538473889057,
-        5148379449309643,
-        3404541527516947,
-        4392962886594992,
-        2378785358223021,
-        2800943463368620,
-        4268836585857845,
-        3448617553952675,
-        5394640659521845,
-        5251758508658519,
-        3922376473767333,
-        4804170302229062,
-        2407350781759174,
-        2742645189362104,
-        3854351304093528,
-        2822997585365021,
-        5072515831413178,
-        4708622849727417,
-        4452324703008939,
-        4930642323184414,
-        2642617815572144,
-        3211007884646462,
-        3412337026922554,
-        2316119100299035,
-        5171483152994470,
-        4427181562192845,
-        4895434195536421,
-        5662905121792730,
-        2929558273968947,
-        3817919780611260,
-        3217724273071181,
-        2265524787300260,
-        5050557276478384,
-        3977467749658526,
-        5300056486526257,
-        5482614743153837,
-        3259412166534546,
-        4325888114945848,
-        2578896608826673,
-        2343565819350565,
-        4387575788855726,
-        3490392419793178,
-        5137359769805725,
-        5019761151756246,
-        3790425683323570,
-        4659033290967113,
-        2155575101372214,
-        2667901751772823,
-        3958783433501621,
-        2980234995894826,
-        5403454738511928,
-        5144005967405350,
-        4402845204804780,
-        5025176164900946,
-        2487598486819109,
-        3115368626116394,
-        3456315076637748,
-        2702049694786604,
-        5174791486030165,
-        4551421141901775,
-        4736019102367892,
-        5306672078147000,
-        3055999560235196,
-        3635427158123806,
-        2839494690994867,
-        2543701900610101,
-        4843863987441357,
-        4107201130720791,
-        5115344438635941,
-        5176954268722894,
-        2974640937427867,
-        4142269134663357,
-        2907654477848141,
-        2463417418085781,
-        4577777074168478,
-        3589350882604703,
-        5053796080524055,
-        5408971356686546,
-        3665104845728158,
-        4688712321464783,
-        2434850786784327,
-        2741565003903267,
-        4075327239088562,
-        2940661705016497,
-        5228631449907387,
-        5204482864765884,
-        4162047190037814,
-        4936118676100548,
-        2253409758248508,
-        3138452866583221,
-        3572854182244645,
-        2726242843171883,
-        5337499342326188,
-        4710834490630721,
-        4878944476002714,
-        5477082825111885,
-        2526072670965781,
-        3473793714610732,
-        3362860747590855,
-        2747106182508567,
-        4984581208921005,
-        4229267725019962,
-        5085656014461729,
-        5481505164925005,
-        2965842427567651,
-        4670033237907408,
-        2338076314461375,
-        3060389822315711,
-        3726782991167397,
-        2962629924163998,
-        5101111858280527,
-        4815284471127495,
-        4600757698755628,
-        4983413243916856,
-        2410622741954089,
-        3358338416106175,
-        3263919063435223,
-        2571202576593072,
-        4988983415917125,
-        4465645814606380,
-        5118619218417341,
-        5446317168033832,
-        2760251603869461,
-        3905870644504395,
-        2611905044549326,
-        2168765481829396,
-        4811967547694503,
-        3841126564556949,
-        5151638388170914,
-        5153876202142154,
-        3417735130179346,
-        4378669503869362,
-        2368889485137836,
-        2799844622828461,
-        4257841872233269,
-        3458513158602530,
-        5392442441572791,
-        5263852197039957,
-        3937769233903013,
-        4792075540105799,
-        2402952064160195,
-        2734949413273786,
-        3842256944623575,
-        2833992835991324,
-        5067019078580540,
-        4720716806544183,
-        4465518708193580,
-        4925144496479134,
-        2644816167871150,
-        3198913927829440,
-        3399142887389241,
-        2323815950259482,
-        5161588219433127,
-        4440375164855242,
-        4903130911017766,
-        5660705427448794,
-        2937254184406066,
-        3806925066986558,
-        3206728888489163,
-        2269923236463396,
-        5036264296405937,
-        3989562109128605,
-        5304455069909043,
-        5487012118576301,
-        3273705146738066,
-        4309395843051321,
-        2569000735741359,
-        2342466844461349,
-        4376581209448878,
-        3502486913611929,
-        5135161283421214,
-        5028556305254356,
-        3805818443459378,
-        4646938663061579,
-        2150077140449588,
-        2662404730504472,
-        3947788585659444,
-        2991230246521128,
-        5397957985679418,
-        5159398324887845,
-        4420437122413741,
-        5016379803443283,
-        2489796973205028,
-        3105473692423851,
-        3442021559694387,
-        2709746678964651,
-        5165996332400855,
-        4565714121974220,
-        4744815329608084,
-        5304472652238520,
-        3061496313199290,
-        3622233421243679,
-        2824101528206002,
-        2548100618340021,
-        4833969053880015,
-        4122593890856470,
-        5119742887669798,
-        5180251998300110,
-        2990033429128218,
-        4130174775193151,
-        2897758470545099,
-        2463417954823830,
-        4564583471506079,
-        3602544753702558,
-        5052696971549848,
-        5418866021812432,
-        3680497471646238,
-        4674418670303569,
-        2428253180147140,
-        2737167494262436,
-        4058835101542834,
-        2953855978898351,
-        5223134697074878,
-        5218775710620474,
-        4173042172097847,
-        4927322314511813,
-        2253408952943417,
-        3131856333556151,
-        3558560799519013,
-        2735039204760106,
-        5328704054479278,
-        4725127470703039,
-        4893237992815131,
-        5472684241729997,
-        2532669069775252,
-        3459500600189486,
-        3351865497095494,
-        2751504631803031,
-        4974686275228590,
-        4244660350937912,
-        5091153840905379,
-        5482604005464397,
-        2979035761794722,
-        4661236876449873,
-        2335876620118204,
-        3054892935134017,
-        3714688631697317,
-        2970326639906845,
-        5094515728037969,
-        4829577451199940,
-        4612852326530221,
-        4979014794752824,
-        2416119629004967,
-        3347343836699201,
-        3249625412274134,
-        2577800183230000,
-        4979088482355782,
-        4484336975407530,
-        5126316202334143,
-        5446316631163304,
-        2773445072445333,
-        3895975442507469,
-        2597611124952908,
-        2172064419495572,
-        4799873456659880,
-        3857618836451477,
-        5152738302452644,
-        5159372954974793,
-        3432028244469650,
-        4364376121143603,
-        2358993611921450,
-        2799845293916079,
-        4246847158608821,
-        3468408629165729,
-        5389144577778233,
-        5274846373793491,
-        3952062482411045,
-        4781080423827913,
-        2399652858058049,
-        2728353014464316,
-        3830162450935766,
-        2844988086617628,
-        5060422814120254,
-        4731711117515573,
-        4478712713509293,
-        4918547292494878,
-        2648114031666860,
-        3187919482509123,
-        3387048393701432,
-        2332612311847834,
-        5152792797368360,
-        4454668144927559,
-        4911927138258088,
-        5658505733104729,
-        2946049472122288,
-        3795930353230785,
-        3195733503775945,
-        2274321819975333,
-        5023070827961266,
-        4002755980226331,
-        5307754007446197,
-        5492509005626668,
-        3286898749400593,
-        4292903437070011,
-        2558005351028270,
-        2342467515548711,
-        4365586495824430,
-        3514581407299608,
-        5132962797036831,
-        5037351458752466,
-        3821211069377458,
-        4635943412435020,
-        2144579045440562,
-        2656907709105177,
-        3936793603599412,
-        3001125985519655,
-        5391361721219132,
-        5173691304960163,
-        4436929528263982,
-        5008682819264596,
-        2490895948094243,
-        3095578624644653,
-        3426628531123250,
-        2717443663142827,
-        5158300690530521,
-        4580007102046538,
-        4753611422499349,
-        5301173580353592,
-        3066993200381113,
-        3609039818450080,
-        2808708365417137,
-        2552499335938742,
-        4824074254405328,
-        4139086162750869,
-        5124141202616999,
-        5183549728008269,
-        3006525432587290,
-        4118080415591873,
-        2887862463242056,
-        2464517869234070,
-        4551389868712607,
-        3614639247521309,
-        5050498485165465,
-        5427661175310543,
-        3695890231912990,
-        4660125153360211,
-        2421655573510082,
-        2734969141963813,
-        4042342829779378,
-        2967050118562606,
-        5217637944242368,
-        5233068556475193,
-        4184037154027064,
-        4918525953054149,
-        2253408281855927,
-        3124160423250106,
-        3544267282706724,
-        2743835700566186,
-        5319908632545711,
-        4740519828185533,
-        4907531509758620,
-        5467186146720333,
-        2540365114430227,
-        3446306997526959,
-        3340870246600004,
-        2757002458507543,
-        4964791341667247,
-        4260052976855734,
-        5096651667480228,
-        5484802223413708,
-        2991129718742817,
-        4653540026619986,
-        2334776437402938,
-        3049396048083524,
-        3701494626381732,
-        2979123001495197,
-        5087919597795284,
-        4843870297054658,
-        4626046466063663,
-        4974616345588792,
-        2422716027814566,
-        3336349391509956,
-        3236431138523091,
-        2585497301625648,
-        4970293194508743,
-        4501928490363305,
-        5135112563661122,
-        5446316228510504,
-        2785539029393428,
-        3884980728882768,
-        2583317205356361,
-        2175363357030677,
-        4786679988215208,
-        3874111108214932,
-        5153838350952101,
-        5165969085217480,
-        3446321358890898,
-        4351182115828020,
-        2350197116246312,
-        2799845965003825,
-        4235852444984373,
-        3479403745443232,
-        5385846848201403,
-        5285840550547153,
-        3967455242546725,
-        4768985661704650,
-        2396353652086846,
-        2722856261631551,
-        3818068091596885,
-        2855983337244059,
-        5054926061287615,
-        4743805074332339,
-        4490807341283886,
-        4913049465920670,
-        2651411895593515,
-        3176925037319878,
-        3373854254168247,
-        2341408673436186,
-        5142897863807017,
-        4467861613372228,
-        4919623853739433,
-        5656306038760793,
-        2954844894187183,
-        3786035151233859,
-        3185837630690503,
-        2278720403356326,
-        5009877359516594,
-        4014850205609754,
-        5311053079201207,
-        5496906515266860,
-        3301191863821841,
-        4276411031088828,
-        2548109477811884,
-        2342468052418344,
-        4353492270572078,
-        3526675901118359,
-        5130764310652320,
-        5046146612250576,
-        3836603695295411,
-        4624948296157133,
-        2140180461928240,
-        2651410687836698,
-        3926898267385011,
-        3013220747773735,
-        5385864968386622,
-        5189083662442658,
-        4453421934245295,
-        5000985835217108,
-        2493094300262433,
-        3086783202710959,
-        3412335014180017,
-        2725140647321003,
-        5149505402814683,
-        4594300082118983,
-        4761308003894038,
-        5297874642817336,
-        3072489953214135,
-        3594746569942177,
-        2793315202499759,
-        2557997565296567,
-        4815278832471761,
-        4155578300296596,
-        5127440140154153,
-        5186847457585484,
-        3021917924418714,
-        4104886544494019,
-        2877966455807942,
-        2465617783513367,
-        4538196266050335,
-        3627833252836764,
-        5049399510408858,
-        5437555840436429,
-        3711282857831070,
-        4645831502067925,
-        2415057832524223,
-        2731671143950758,
-        4025850558016049,
-        2980244258095789,
-        5213240703037634,
-        5246261890702135,
-        4193932490241721,
-        4909729591596486,
-        2254507122527285,
-        3117564024571964,
-        3529973899981220,
-        2752632062154538,
-        5312212722239792,
-        4755912319885626,
-        4920725649160989,
-        5461688051579597,
-        2548061159085075,
-        3432013883236657,
-        3329874861886786,
-        2762500419298840,
-        4954896273888176,
-        4276545114401460,
-        5102149494055077,
-        5487000575580875,
-        3004323187318689,
-        4645843310876754,
-        2333676120469944,
-        3043899161032903,
-        3688300755284003,
-        2987919228865949,
-        5081323333334869,
-        4858163142909247,
-        4638140959620528,
-        4970217896293560,
-        2428212914996389,
-        3325354812103110,
-        3222137487362129,
-        2592094774175921,
-        4962597418420680,
-        4520619516946855,
-        5142809547709124,
-        5447415203267623,
-        2798732632187028,
-        3873985881040338,
-        2569023419977671,
-        2178662294697109,
-        4774585897180584,
-        3890603379978259,
-        5154938265233830,
-        5171465838049990,
-        3459514961553426,
-        4336888733102261,
-        2340301243029927,
-        2799846501873714,
-        4224857731359797,
-        3490398861851935,
-        5382548984406717,
-        5296834593083086,
-        3982848002682534,
-        4757990411078090,
-        2393054446115900,
-        2716259862822081,
-        3805973597909204,
-        2866978453521563,
-        5049429174237249,
-        4754799519521458,
-        4504001346599600,
-        4907551639346462,
-        2654709759388969,
-        3165930592130504,
-        3360660114766005,
-        2351304546652315,
-        5134102441873449,
-        4481055216034498,
-        4927320703569579,
-        5654106344416728,
-        2963640182034350,
-        3775040437609157,
-        3174842245977413,
-        2284218498496167,
-        4995584379313202,
-        4026944565079706,
-        5314352150956089,
-        5502403402448299,
-        3315484978112145,
-        4259918759325246,
-        2538213604726570,
-        2342468723505705,
-        4342497691165358,
-        3538770394806167,
-        5127466446857633,
-        5054941765748686,
-        3851996455431220,
-        4612853534033870,
-        2135781878546990,
-        2647013178065051,
-        3915903419542707,
-        3024215998269094,
-        5380368215553983,
-        5203376642515105,
-        4469914340095409,
-        4992189473759444,
-        2495292786779296,
-        3076888134800689,
-        3398041497236656,
-        2733937142996011,
-        5141809760813149,
-        4608593062191300,
-        4770104231003031,
-        5295675082691255,
-        3079086217805878,
-        3581552967279650,
-        2777922039710894,
-        2563495660305592,
-        4805384033128145,
-        4172070572060052,
-        5131838589188139,
-        5190145321380298,
-        3038409927746714,
-        4092792185023813,
-        2869169960132675,
-        2467817343638296,
-        4523903017542431,
-        3641027124065691,
-        5047200889806619,
-        5446350993934539,
-        3725575972121247,
-        4631537850906838,
-        2409559737514941,
-        2728373145806632,
-        4008258908973617,
-        2994538043605420,
-        5208843461832772,
-        5260554602338997,
-        4204927472301883,
-        4900933364225478,
-        2255605828849971,
-        3110967625762622,
-        3515680383037859,
-        2761428557829546,
-        5303417434523953,
-        4770205165740344,
-        4935019165973406,
-        5457289602415437,
-        2555757203739922,
-        3418820414660915,
-        3318879611391424,
-        2767998380221336,
-        4945001340195760,
-        4291937740319282,
-        5107647320498855,
-        5489198793530186,
-        3018616167391136,
-        4637046949419091,
-        2332575937754678,
-        3038402273851209,
-        3675106884317219,
-        2997814967733277,
-        5074727202961111,
-        4871356477136189,
-        4649136075898418,
-        4965819447129528,
-        2434809313805988,
-        3313260855155016,
-        3208943213611087,
-        2599791892440754,
-        4953801996487113,
-        4539310677748006,
-        5150506397539399,
-        5447414666396966,
-        2811926100762900,
-        3862991167284564,
-        2554729500250180,
-        2183060743860246,
-        4762491806015016,
-        3907095651872787,
-        5156038313733160,
-        5176962591013700,
-        3473808075843602,
-        4322595216158902,
-        2331504881572517,
-        2800946684589236,
-        4214962529363124,
-        3500294466501790,
-        5380350766457535,
-        5307828769836620,
-        3997141251190439,
-        4746995294800331,
-        2390854751772730,
-        2710763109989316,
-        3793879238439250,
-        2879073215775643,
-        5042832909645762,
-        4766893476338352,
-        4516095840156466,
-        4902053946858910,
-        2658007623315624,
-        3154936146810187,
-        3346366597822644,
-        2361200285650715,
-        5125307019808810,
-        4495348196106943,
-        4935017419050925,
-        5651906650072662,
-        2973535115727150,
-        3765145235612231,
-        3163846727046466,
-        2288616947790760,
-        4982390910868531,
-        4039038790332057,
-        5317651088362172,
-        5506800777870762,
-        3329778092533393,
-        4244525864971839,
-        2528317597423657,
-        2342469260375467,
-        4330403465913006,
-        3550864888624918,
-        5125267960473122,
-        5063736919246667,
-        3867389081349173,
-        4601858417756111,
-        2131383295034796,
-        2642615668424476,
-        3904908571700530,
-        3036310760523174,
-        5373771816744897,
-        5218768999997472,
-        4486406746076722,
-        4984492489580756,
-        2497491138947231,
-        3066993201239218,
-        3383747980424367,
-        2742733504584236,
-        5133014607315038,
-        4622886042263617,
-        4777800812266648,
-        5293475656782775,
-        3085682616615477,
-        3569458742027299,
-        2762528876922028,
-        2568993889663418,
-        4795489099435858,
-        4188562709605651,
-        5135137526725292,
-        5193443050957385,
-        3053802419578138,
-        4080697825553606,
-        2859273952829632,
-        2470016769545497,
-        4510709414880031,
-        3654221129381147,
-        5045002403422108,
-        5455146147432649,
-        3740968598039327,
-        4618343845591127,
-        2404061508156986,
-        2726174793638954,
-        3991766637210288,
-        3008831694897452,
-        5203346709000133,
-        5274847448193715,
-        4215922454230973,
-        4892137002767814,
-        2256704669390258,
-        3104371092866625,
-        3501387000312226,
-        2771324431045674,
-        5295721524087090,
-        4785597657440566,
-        4948213171288991,
-        5451791507405644,
-        2564552625804818,
-        3405626811998388,
-        3307884361027006,
-        2773496206926105,
-        4935106406634417,
-        4307330500454960,
-        5113145147073704,
-        5491397145697224,
-        3031809635967008,
-        4629350099589203,
-        2331475755039413,
-        3034005032646220,
-        3661912879001762,
-        3006611329321757,
-        5068130938500696,
-        4885649322990779,
-        4661230703673140,
-        4961421132183223,
-        2442505090025507,
-        3303365787375818,
-        3194649428232396,
-        2607489010836659,
-        4945006708640201,
-        4556902192703780,
-        5158203381456330,
-        5447414263744038,
-        2825119569207700,
-        3853095965287638,
-        2540435580653634,
-        2187459058936983,
-        4750397714980392,
-        3924687435264018,
-        5157138228014633,
-        5183558855473986,
-        3489200701892627,
-        4309401344929975,
-        2322708385766308,
-        2802046867304758,
-        4203967815738547,
-        3511289448692766,
-        5377052902662849,
-        5318822946590281,
-        4012534011195176,
-        4734900532676939,
-        2388655057298488,
-        2704166711310918,
-        3781784744751440,
-        2891167843812123,
-        5037336156813124,
-        4777887787309614,
-        4528190468062132,
-        4896556120284574,
-        2662404998869927,
-        3145041213248717,
-        3333172458289458,
-        2371096158866972,
-        5116511597875114,
-        4508541664551485,
-        4942714268881198,
-        5649706955728469,
-        2982330403443118,
-        3754150521987528,
-        3152851342333376,
-        2294115042799785,
-        4969197442423858,
-        4052232661429784,
-        5319850648489150,
-        5512297664921001,
-        3344071206823698,
-        4228033458990656,
-        2519521235835047,
-        2343569308872877,
-        4319408752288557,
-        3564058759722646,
-        5123069474088483,
-        5073631718590281,
-        3882781841484982,
-        4590863167129423,
-        2126984711653803,
-        2638218024435101,
-        3893913589640625,
-        3047305876931878,
-        5368275063912258,
-        5233061979938847,
-        4501799640299188,
-        4976795505533140,
-        2500789137091743,
-        3058197645087668,
-        3368354951853357,
-        2751530000390317,
-        5125318831226847,
-        4636079376490559,
-        4785497527879065,
-        5290176585028790,
-        3092278881076149,
-        3556265139364772,
-        2747135714133291,
-        2575591630517948,
-        4786693677502290,
-        4205054981369106,
-        5138436464262446,
-        5197840292162247,
-        3070294422906266,
-        4068603466083527,
-        2849377811308862,
-        2472216195452825,
-        4497515812217758,
-        3667415000479002,
-        5043903428665373,
-        5465040812558406,
-        3756361358175008,
-        4604050194430039,
-        2398563413147832,
-        2723976307253675,
-        3975274365446831,
-        3023125346058412,
-        5198949467795399,
-        5288040782420529,
-        4225817924663359,
-        4883340641310150,
-        2258902887471536,
-        3097774694188355,
-        3487093483500065,
-        2781220304261803,
-        5288025613781171,
-        4800990014922932,
-        4961407310691360,
-        5447392924023755,
-        2573348182087442,
-        3392433209335990,
-        3296889110531516,
-        2780093545127705,
-        4926310984700849,
-        4323822503782830,
-        5117543596107434,
-        5492495852018631,
-        3046102616170657,
-        4621653249759314,
-        2331474949734323,
-        3029607657223503,
-        3648719007903905,
-        3016507068320286,
-        5062634319885786,
-        4899942168845368,
-        4673325331578806,
-        4957022683019062,
-        2450201000462755,
-        3292371342186572,
-        3180355777202377,
-        2616285506642613,
-        4936211286706505,
-        4575593219287331,
-        5165900365504333,
-        5447413726873253,
-        2839412549411348,
-        3842101251663063,
-        2527241172684991,
-        2192957019859352,
-        4738303623945767,
-        3941179707027346,
-        5157138764886058,
-        5189055608306496,
-        3503493816182931,
-        4295107962204215,
-        2313912024177827,
-        2803147050020281,
-        4192972967896370,
-        3522284564970398,
-        5373755173085890,
-        5329817123343814,
-        4027926771330858,
-        4723905282181451,
-        2386455228737718,
-        2698669958347081,
-        3768590739435982,
-        2903262606066332,
-        5031839403980485,
-        4789981744126508,
-        4540284961618998,
-        4891058427928093,
-        2666802374293031,
-        3134046768059471,
-        3319978318756144,
-        2380992032083101,
-        5107716041723818,
-        4521735132996027,
-        4950410984362544,
-        5648606773012179,
-        2992225202918062,
-        3744255319990730,
-        3142955469248061,
-        2300712649567659,
-        4956003973979314,
-        4064326886682135,
-        5323149720244032,
-        5516695040343463,
-        3358364187027218,
-        4211541187096000,
-        2509625362749862,
-        2344669491588142,
-        4308414038663980,
-        3577252765038230,
-        5120870987703716,
-        5082426872088390,
-        3898174601620664,
-        4579868050851663,
-        2123685505551786,
-        2633820514794526,
-        3882918741929391,
-        3059400639054887,
-        5362778311079619,
-        5248454337421341,
-        4518292180498102,
-        4969098655703379,
-        2504087001018526,
-        3049402223022902,
-        3354061434909996,
-        2761426007824174,
-        5117623189225440,
-        4650372356562877,
-        4793194109142681,
-        5287977024902453,
-        3098875145667893,
-        3543071402353573,
-        2731742551344425,
-        2582189237285950,
-        4777898255568721,
-        4221547118914834,
-        5141735401799600,
-        5201138021739205,
-        3087885937993114,
-        4056509106613320,
-        2840581315502652,
-        2474415621491483,
-        4484322075337630,
-        3681708383335578,
-        5041704808063006,
-        5473835966056516,
-        3771753984093089,
-        4589756677486551,
-        2393065183789878,
-        2721777820737325,
-        3957682582055598,
-        3037418997350444,
-        5194552226590536,
-        5302333628275247,
-        4236813040941249,
-        4874544414070213,
-        2261101239639599,
-        3091178295379141,
-        3472800100774432,
-        2791116177478060,
-        5280329837693107,
-        4815282994995378,
-        4973501938597025,
-        5441894963231690,
-        2582143604021265,
-        3379239606673463,
-        3285893860036154,
-        2786691017678106,
-        4916415916790705,
-        4339215129831853,
-        5121941911054507,
-        5494694204185669,
-        3060395596243233,
-        4613956399798353,
-        2331474278646962,
-        3024110770172881,
-        3635525002588320,
-        3026402807318942,
-        5056038055294298,
-        4914235014700086,
-        4684320447725624,
-        4952624233854901,
-        2457896776682403,
-        3281376762779598,
-        3167161503451463,
-        2625082136535351,
-        4928515376400713,
-        4593184734242978,
-        5172497837793488,
-        5447413190002468,
-        2853705529614868,
-        3831106403820632,
-        2512947253088573,
-        2198454846432920,
-        4726209667128999,
-        3958771490418577,
-        5158238679167404,
-        5195651738549054,
-        3517786930473108,
-        4281913956888631,
-        2306215040130593,
-        2804247098518203,
-        4181978254271921,
-        3533279547161374,
-        5370457309291204,
-        5340811300097476,
-        4042220019838891,
-        4712910165772490,
-        2385355046022453,
-        2693173071296459,
-        3756496380097100,
-        2915357233971740,
-        5026342651016645,
-        4800976189315498,
-        4552379589524664,
-        4885560601353885,
-        2671199615629606,
-        3123052322870353,
-        3306784313440559,
-        2391987282709405,
-        5098920619659178,
-        4536028247286201,
-        4957008322565042,
-        5646407078536913,
-        3003219648238510,
-        3734360117862731,
-        3131960084534843,
-        2307310122117933,
-        4942810505534642,
-        4076421246283159,
-        5325349280371010,
-        5522191927393702,
-        3373756812945298,
-        4196148292742593,
-        2500828866943652,
-        2345769540085808,
-        4296319813411755,
-        3589347258856982,
-        5117572989691301,
-        5091222025586371,
-        3913567227538746,
-        4568872934573775,
-        2120386433798696,
-        2629423005022879,
-        3871923894087214,
-        3072594912936871,
-        5357281558247108,
-        5262747317493660,
-        4533685074720568,
-        4962501183283538,
-        2507384999162910,
-        3039507155243703,
-        3339767917966634,
-        2771321880909231,
-        5109927547354976,
-        4664665202417595,
-        4800890824754970,
-        5285777598993844,
-        3106570921756341,
-        3529877799691045,
-        2716349254337832,
-        2588786978140736,
-        4768003321876305,
-        4238039390678161,
-        5145034339336625,
-        5204435751316291,
-        3104377807234587,
-        4045514258639817,
-        2830685308199609,
-        2476615047399068,
-        4471128472675229,
-        3694902254433306,
-        5039506321678366,
-        5483730631182273,
-        3787146744228770,
-        4576562537953239,
-        2388666600408629,
-        2719579334352047,
-        3941190310292269,
-        3051712648642477,
-        5189055473757897,
-        5315526828284333,
-        4246708511242564,
-        4866847564109253,
-        2263299457720878,
-        3084581896700871,
-        3457407072203295,
-        2802111562191021,
-        5272633927256115,
-        4830675352477744,
-        4986695943781667,
-        5437496379849800,
-        2592038671931666,
-        3366046004010936,
-        3274898475322936,
-        2794387867638555,
-        4906520983229360,
-        4354607755749676,
-        5126340360219309,
-        5496892422134851,
-        3074688576446882,
-        4606259684186064,
-        2332572984969521,
-        3019713394750163,
-        3622331131621663,
-        3037398057814175,
-        5050541436679387,
-        4927428348926901,
-        4695315564003515,
-        4948225784559668,
-        2465592687119523,
-        3270382317590352,
-        3152867718072644,
-        2633878632341305,
-        4920819600181577,
-        4611875760826529,
-        5180194821841490,
-        5448512164759459,
-        2867998509818517,
-        3821211201823705,
-        2499752844988858,
-        2203952807355417,
-        4714115576094374,
-        3975263627964305,
-        5158239216038701,
-        5201148491381564,
-        3532080178981140,
-        4268720085790647,
-        2298518190170016,
-        2805347281233853,
-        4169884029019568,
-        3545374040849054,
-        5368259091341893,
-        5351805342502209,
-        4056513402564653,
-        4701914915277001,
-        2384254729089460,
-        2688775830091469,
-        3743302374781513,
-        2928551373635869,
-        5021945275594054,
-        4813070011914537,
-        4563374571453754,
-        4881162286276252,
-        2676696502811558,
-        3113157389177811,
-        3292490662279597,
-        2402982533204639,
-        5091224709353386,
-        4549221715730743,
-        4964705172264116,
-        5644207384192719,
-        3013114447582383,
-        3724464915865804,
-        3122064211449529,
-        2313907594537262,
-        4929617037089969,
-        4089614983163287,
-        5328648352125636,
-        5526589302816165,
-        3388049927235475,
-        4179656020979009,
-        2490932993858467,
-        2346869588583474,
-        4285325099787306,
-        3602541129954838,
-        5115374503306534,
-        5100017179084481,
-        3928959987674557,
-        4557877684078286,
-        2118186873542439,
-        2626125007010080,
-        3860928912027181,
-        3084689540973352,
-        5351784805414469,
-        5277040163348379,
-        4550177614919611,
-        4954804333453648,
-        2511782374586141,
-        3030711733310008,
-        3324374889395625,
-        2781217754125489,
-        5102231771266784,
-        4677858670862137,
-        4807487894390811,
-        5283578038867506,
-        3114266697975861,
-        3517783708656422,
-        2700956091549094,
-        2595384584908867,
-        4759207899942736,
-        4254531528223889,
-        5148333276873651,
-        5208832992521024,
-        3120869810562588,
-        4033419899169737,
-        2821888678306743,
-        2479913984934557,
-        4457934735795229,
-        3708096259748890,
-        5037307835293727,
-        5492525784680383,
-        3802539370146852,
-        4562269020878679,
-        2384267882678579,
-        2718480493812272,
-        3924698038528811,
-        3067105811431214,
-        5184658232421834,
-        5328720162380204,
-        4256603981675079,
-        4858051202651587,
-        2266597187429806,
-        3077985363805001,
-        3443113689477790,
-        2813106947034926,
-        5264938016950323,
-        4844968198332335,
-        4998790571556260,
-        5431998284840006,
-        2601933605624338,
-        3352852535435193,
-        3263903224827573,
-        2800985205840284,
-        4897725427078064,
-        4371099893295403,
-        5130738675035182,
-        5499090774301761,
-        3088981422301730,
-        4598562834356175,
-        2333671691423281,
-        3015316153545174,
-        3608037614678302,
-        3047293796812704,
-        5045044683846747,
-        4941721194781619,
-        4706310814368189,
-        4944926847023283,
-        2474387974966819,
-        3259387872401105,
-        3138573932693953,
-        2642675128147387,
-        4912024178248008,
-        4629467275782177,
-        5186792294261717,
-        5448511762106274,
-        2882291489891093,
-        3810216488199002,
-        2485458925392440,
-        2209450634060186,
-        4702021485059749,
-        3992855411486481,
-        5159339264537646,
-        5206645244213946,
-        3547472805030165,
-        4254426703065015,
-        2289721694363936,
-        2806447329731903,
-        4158889315526191,
-        3556369157257759,
-        5364961227547078,
-        5362799519255742,
-        4071906162569263,
-        4690919798999240,
-        2383154546374323,
-        2683278942909904,
-        3731207881093831,
-        2941745513300126,
-        5016448522761286,
-        4824064456972584,
-        4575469199359420,
-        4875664593919772,
-        2682193389993382,
-        3103262455616341,
-        3279296522877355,
-        2413977918048800,
-        5082429153201962,
-        4562415184175286,
-        4971302510466614,
-        5642007689848396,
-        3024108892902704,
-        3713470336458829,
-        3111068692518711,
-        2320505201305392,
-        4916423434296496,
-        4101709208415510,
-        5330847912252613,
-        5532086189735203,
-        3403442553284628,
-        4163163614997825,
-        2482136498052258,
-        2349069148708916,
-        4274330386162729,
-        3615735135401366,
-        5113176016921766,
-        5108812332582462,
-        3944352747679167,
-        4546882567800397,
-        2115987179199655,
-        2621727497369505,
-        3848834552557227,
-        3097883814724137,
-        5346288052450757,
-        5291333009202970,
-        4565570509141949,
-        4947107349274831,
-        2516179750140445,
-        3021916177158714,
-        3308981860824487,
-        2791113761559474,
-        5094535995047647,
-        4692151516716727,
-        4815184610003228,
-        5281378612958897,
-        3121962608412982,
-        3504589971776166,
-        2685562928629157,
-        2603081703173701,
-        4750412478009167,
-        4271023665769617,
-        5150532702782900,
-        5212130722097982,
-        3138461325518492,
-        4021325539699529,
-        2813092182500534,
-        2483212922601246,
-        4444741133132828,
-        3722389642605466,
-        5036208726319008,
-        5501320938178364,
-        3816832618654757,
-        4547975369717590,
-        2379869165079730,
-        2716282007426994,
-        3907106255268778,
-        3082498974351023,
-        5180260991216971,
-        5343012874017066,
-        4267599097821897,
-        4849254975411650,
-        2269895051225518,
-        3072488476754507,
-        3427720660906653,
-        2824102331878960,
-        5257242106644403,
-        4859261178273709,
-        5010885199461925,
-        5427599835675716,
-        2611828673534610,
-        3339658932772666,
-        3252907974332083,
-        2808682055800861,
-        4888930005144495,
-        4386492519213226,
-        5135137124199984,
-        5501288992250942,
-        3103274402505251,
-        4591965496154062,
-        2334770531963569,
-        3010918777991384,
-        3594843743580444,
-        3058289047308065,
-        5039548065100634,
-        4954914394659633,
-        4717305930646079,
-        4940528397859121,
-        2483183397031844,
-        3249492938708562,
-        3125379658942911,
-        2651471623822525,
-        4904328267942087,
-        4647058790737952,
-        5193389766550871,
-        5448511225235232,
-        2897683981722390,
-        3800321286202074,
-        2472264383206070,
-        2214948460634011,
-        4689927394025253,
-        4009347683249937,
-        5159339667191087,
-        5213241374456504,
-        3561765919320470,
-        4241232831967031,
-        2283124221944479,
-        2808647024075457,
-        4147894467684013,
-        3568463650945567,
-        5361663497969990,
-        5373793696009404,
-        4086199545295025,
-        4679924548503623,
-        2382054229441331,
-        2677782190077138,
-        3718013875778244,
-        2954939787051039,
-        5012051281425350,
-        4835058767943846,
-        4586464315506239,
-        4871266278973211,
-        2687690142826535,
-        3092268010427094,
-        3266102383344169,
-        2426072680302881,
-        5074733242765097,
-        4575608652619957,
-        4977899714451255,
-        5639807995504074,
-        3035103204005425,
-        3703575134461901,
-        3100073307805621,
-        2327102673724722,
-        4903229965851951,
-        4114903079513367,
-        5333047472379463,
-        5536483565157538,
-        3418835179202580,
-        4147770854862017,
-        2474439648091553,
-        2351268843052214,
-        4262236160910504,
-        3628929006499094,
-        5110977530536999,
-        5117607486080572,
-        3958645996187201,
-        4536986963019340,
-        2113787619074598,
-        2618429365007906,
-        3837839570628266,
-        3109978442760618,
-        5340791165400389,
-        5305625989144346,
-        4580963537713215,
-        4939410499444941,
-        2520577125694750,
-        3013120755225019,
-        3294688344012198,
-        2801009634644532,
-        5086840353177183,
-        4706444496789174,
-        4821781813987869,
-        5279179052832431,
-        3130757896129208,
-        3491396369113767,
-        2670169765840419,
-        2610778955787336,
-        4741617056075725,
-        4287515937532945,
-        5153831640188853,
-        5215428451674940,
-        3156052840605341,
-        4009231180229321,
-        2804295552607668,
-        2486511860136991,
-        4431547396252827,
-        3736683025331098,
-        5034010239934240,
-        5510116091545274,
-        3832225244441638,
-        4534781364401877,
-        2376569958977714,
-        2715183032669619,
-        3889514471877545,
-        3097892137270832,
-        5175863750012107,
-        5356206208244009,
-        4277494568254284,
-        4841558125581633,
-        2274292292562094,
-        3065892078076364,
-        3413427278312092,
-        2835097716592050,
-        5249546196207539,
-        4874653535756076,
-        5022979827236519,
-        5423201252162498,
-        2622823118855058,
-        3326465330110267,
-        3240813077991217,
-        2816378905761439,
-        4879034937234351,
-        4401885145131178,
-        5139535439147057,
-        5503487344417724,
-        3118666894205605,
-        4584268780410700,
-        2336968749913905,
-        3006521402568793,
-        3580550226637211,
-        3069284297934371,
-        5034051312267994,
-        4969207240514224,
-        4727201535165121,
-        4936130082912560,
-        2491978684747940,
-        3238498359301715,
-        3111085873564221,
-        2661367631256384,
-        4896632357505222,
-        4665749817190432,
-        5199987238971097,
-        5448510688364319,
-        2911976961926039,
-        3789326572577370,
-        2459069975106357,
-        2221545933184412,
-        4677833302990628,
-        4026939466641170,
-        5159340204062127,
-        5218738127288885,
-        3577158545238423,
-        4228038960869174,
-        2275427237766302,
-        2810846718419139,
-        4136899754059436,
-        3580558144633248,
-        5359465145802951,
-        5384787738545210,
-        4100492793802931,
-        4668929432225862,
-        2382053558353971,
-        2673384948872147,
-        3705919382221634,
-        2968133926715296,
-        5006554394374853,
-        4847152724760613,
-        4597459431784257,
-        4865768586616602,
-        2694286541636136,
-        3082373211083351,
-        3251808732183080,
-        2438167442556962,
-        5065937686613801,
-        4588802121064501,
-        4984497052522681,
-        5637608301159751,
-        3046097514976947,
-        3693679932465101,
-        3090177434589235,
-        2334799657902900,
-        4890036497407278,
-        4126997304765591,
-        5335247032506184,
-        5540881074797729,
-        3433128293492885,
-        4132378094726336,
-        2465643152416545,
-        2353468403177911,
-        4251241447285927,
-        3642123011814679,
-        5108779044152103,
-        5126402639578554,
-        3974038756322884,
-        4525991846741451,
-        2111588058949670,
-        2615131366995107,
-        3826844722786088,
-        3123172582293804,
-        5336393924195397,
-        5319918834998937,
-        4595257054525633,
-        4932813027025099,
-        2526074147094430,
-        3004325198942523,
-        3279295315441188,
-        2812005019488566,
-        5080244088585821,
-        4719637831015990,
-        4828379017841438,
-        5275880115295918,
-        3138453672348601,
-        3479302143861287,
-        2654776468833826,
-        2618476074052299,
-        4732821634011083,
-        4304008075078673,
-        5156031200315702,
-        5219825692879674,
-        3173644355561247,
-        3998236466604744,
-        2795499056932659,
-        2490910309300512,
-        4418353793590426,
-        3749876896428827,
-        5031811753549344,
-        5518911245043384,
-        3847618004577448,
-        4520487847458515,
-        2373270753006769,
-        2714084057781172,
-        3873022200114087,
-        3113285165841842,
-        5172566020434891,
-        5369399542339751,
-        4286290661276623,
-        4832761764123967,
-        2277590022271022,
-        3060395191025869,
-        3398034249740955,
-        2846093101436084,
-        5241850285901618,
-        4888946381610795,
-        5035074320924456,
-        5417703157152704,
-        2633817564175379,
-        3313271861665467,
-        3229817827495728,
-        2824075755591072,
-        4870239515300782,
-        4417277636700202,
-        5143933888311730,
-        5505685562366906,
-        3134059386037030,
-        4576571930580810,
-        2339166967995186,
-        3003223672991578,
-        3567356355539354,
-        3080279414343076,
-        5028554559435352,
-        4982400574741040,
-        4738196785660867,
-        4932831145376046,
-        2501873618440613,
-        3228603425740243,
-        3096792088185402,
-        2671263772777026,
-        4888936447199428,
-        4683341332146080,
-        5206584711391195,
-        5449609797338654,
-        2927369453626391,
-        3779431370580442,
-        2445875567137715,
-        2228143271517213,
-        4665739211956131,
-        4043431604186770,
-        5160440252560816,
-        5224234879990323,
-        3591451659528600,
-        4214845089771189,
-        2268829899433630,
-        2813046278545093,
-        4125905040434986,
-        3591553126824225,
-        5356167416225863,
-        5394682403539896,
-        4114786176528693,
-        4657934315947972,
-        2382052753179955,
-        2668987573449429,
-        3692725511123903,
-        2981328066379553,
-        5002157153169861,
-        4858147035731877,
-        4608454547931075,
-        4860270760042265,
-        2700882806227881,
-        3072478277521880,
-        3238614592649766,
-        2450262204811172,
-        5058241776308008,
-        4601995589509045,
-        4991094390725050,
-        5636508118443204,
-        3057091826079669,
-        3683784730468173,
-        3080281427286194,
-        2342496642081206,
-        4876843028962733,
-        4140191041645719,
-        5337446592633033,
-        5546377961847712,
-        3448520919410838,
-        4115885688745023,
-        2457946168238240,
-        2355667963303609,
-        4239147222033701,
-        3656416394671256,
-        5106580691984935,
-        5134098281448760,
-        3989431516458695,
-        4514996730463561,
-        2110487876234790,
-        2611833368982307,
-        3814750363316135,
-        3137466233585838,
-        5330897171362756,
-        5334211814940312,
-        4610650083096900,
-        4925116177195080,
-        2531571034276255,
-        2995529777008828,
-        3265001664280099,
-        2823000404332729,
-        5072548312497628,
-        4732831299329461,
-        4834976221826079,
-        5273680555038380,
-        3147248960195771,
-        3466108541198887,
-        2640482817672865,
-        2626173192448333,
-        4724026212077514,
-        4320500212624401,
-        5159330137852599,
-        5223123422456503,
-        3191235870648096,
-        3986142107134536,
-        2787801938536498,
-        2494209246967457,
-        4405160056710298,
-        3764170279154459,
-        5030712778792353,
-        5527706398541366,
-        3863010764713130,
-        4507293842142802,
-        2369971547035825,
-        2712985083023798,
-        3855430416722982,
-        3128678328761651,
-        5168168644881099,
-        5382592742348838,
-        4296186131578066,
-        4825065048511677,
-        2283086775235375,
-        3053798792347726,
-        3383740732797722,
-        2858187863690166,
-        5235253887223601,
-        4903239361683115,
-        5046069437071273,
-        5413304707988286,
-        2644812009495699,
-        3301177770630843,
-        3218822577000366,
-        2832872117179553,
-        4861443959149613,
-        4433769774245930,
-        5147232825848627,
-        5506784402905912,
-        3148352366109479,
-        4569974726596296,
-        2341365185945394,
-        2998826297568987,
-        3553062838727065,
-        3091274664838437,
-        5023057806471511,
-        4995593908836911,
-        4748092390179909,
-        4928432696211757,
-        2511768417915559,
-        3217608980550995,
-        3082498302806712,
-        2681159780211013,
-        4881240536893635,
-        4700932847101856,
-        5213182183680349,
-        5449609260467485,
-        2942761945457688,
-        3769536168583513,
-        2433780670665778,
-        2234740609718942,
-        4653645120921505,
-        4061023387578002,
-        5160440655214000,
-        5230831144450481,
-        3606844285446681,
-        4201651084455604,
-        2262232427014302,
-        2815245972888774,
-        4113810680965033,
-        3603647620511906,
-        5353969063927622,
-        5405676580293431,
-        4129079424905527,
-        4648038577080130,
-        2383151459502516,
-        2663490820616662,
-        3679531505808317,
-        2995621583322915,
-        4997759777616196,
-        4869141480789924,
-        4619449664208965,
-        4855872445095705,
-        2707479205037482,
-        3062583343960408,
-        3224320941488805,
-        2462356966934309,
-        5050545731653415,
-        4615188923735861,
-        4996592217299771,
-        5634308424098754,
-        3069185782896695,
-        3673889662688972,
-        3069286042573104,
-        2350193626128568,
-        4863649426300331,
-        4152285266897943,
-        5339646286977354,
-        5550775337270046,
-        3463913545328791,
-        4100492928609342,
-        2450249318277664,
-        2357867523429434,
-        4227052996781348,
-        3669610265769112,
-        5104382205600039,
-        5142893434815670,
-        4003724764835657,
-        4504001614185799,
-        2109387693388967,
-        2608535370969636,
-        3802655869628325,
-        3150660373119023,
-        5326499795809092,
-        5347405149167128,
-        4626043111536966,
-        4917419193147462,
-        2537067921458207,
-        2987833866702908,
-        3249608635709090,
-        2833995789045691,
-        5065952182255066,
-        4747124145184053,
-        4841573425679648,
-        5271481129129514,
-        3156044247911869,
-        3454014450164135,
-        2625089520535328,
-        2633870310713296,
-        4715230790144071,
-        4336992350170001,
-        5161529563761720,
-        5226421152033461,
-        3208827385603873,
-        3974047747664327,
-        2779005308643761,
-        2498607561913378,
-        4391966454179097,
-        3778463662011036,
-        5028514158189601,
-        5536501552039348,
-        3877304013221163,
-        4493000190981584,
-        2366672340933937,
-        2711886242484150,
-        3837838633331748,
-        3145171003178293,
-        5163771403676106,
-        5394686564947878,
-        4306081736228181,
-        4817368198681787,
-        2287484016440752,
-        3048301905297359,
-        3368347838444313,
-        2870282760031032,
-        5227557976786609,
-        4917532207406635,
-        5058164064976938,
-        5408906124606140,
-        2656906100661524,
-        3287984167968315,
-        3207827192287277,
-        2840568967009186,
-        4852648402998315,
-        4449162400163755,
-        5151631140795572,
-        5508982620854837,
-        3164844369568681,
-        4562277876766405,
-        2343563404026676,
-        2994428922146396,
-        3539868967629336,
-        3103369427092647,
-        5018660565266645,
-        5008787243063727,
-        4757988129047750,
-        4925133758675243,
-        2522762729018280,
-        3207714046989523,
-        3069304029055799,
-        2692155165055047,
-        4873544626456769,
-        4718524362057505,
-        5218680278690398,
-        5449608857814044,
-        2958154437158041,
-        3758541589176664,
-        2420586128479538,
-        2242437459679647,
-        4640451384041376,
-        4078615170969235,
-        5160441192084912,
-        5236327763065136,
-        3621137533954586,
-        4187357701598771,
-        2255634954464030,
-        2817445533014856,
-        4102815967340455,
-        3615742114199588,
-        5350671200132678,
-        5415571245419189,
-        4143372807631288,
-        4637043460802368,
-        2384250165825205,
-        2659093445194071,
-        3666337500492858,
-        3009915234614948,
-        4993362536411203,
-        4879036280133412,
-        4630444780355782,
-        4851474264235800,
-        2714075469629227,
-        3052688410399064,
-        3211126801955492,
-        2474451729188518,
-        5041750309719718,
-        4628382392049461,
-        5003189555371068,
-        5632108729754303,
-        3081279605627065,
-        3663994460692043,
-        3059390035270063,
-        2357890610306873,
-        4850455957855658,
-        4165479003778072,
-        5341845847104074,
-        5555172712692381,
-        3479306037160216,
-        4084000656845757,
-        2442552334230432,
-        2361166595314108,
-        4216058283156899,
-        3682804136866841,
-        5102183719215015,
-        5151688588313653,
-        4019117524971340,
-        4494106009535685,
-        2109387156650663,
-        2605237372825764,
-        3791660887699492,
-        3163854512783281,
-        5321003042976323,
-        5361697995021719,
-        4640336628480456,
-        4910821854945219,
-        2543664320267808,
-        2979038310551485,
-        3234215607137952,
-        2846090685517501,
-        5059355917663576,
-        4760317613628725,
-        4848170629664160,
-        5269281569002793,
-        3165939047386816,
-        3440820847501734,
-        2610795869374239,
-        2642666940737235,
-        4706435233992773,
-        4353484621933458,
-        5163728989670712,
-        5229718881610291,
-        3226418900559778,
-        3963053034039749,
-        2771308190247729,
-        2501906499449506,
-        4378772717298968,
-        3792757044736669,
-        5027415183432481,
-        5545296705406131,
-        3892696639139117,
-        4479806185665998,
-        2364472646591026,
-        2710787267726903,
-        3820246850071587,
-        3160564031880375,
-        5160473674098889,
-        5407879899043749,
-        4314877829119575,
-        4808571971310649,
-        2292980769405106,
-        3041705506619215,
-        3352954809873176,
-        2882377522285114,
-        5220961578108592,
-        4931825053261355,
-        5069159315341483,
-        5403408163813945,
-        2667900545981973,
-        3274790699523515,
-        3196831941791916,
-        2849365328597667,
-        4842753469305898,
-        4464554891863979,
-        5154930078332340,
-        5511180972890547,
-        3180236727051178,
-        4554581026936387,
-        2346861133735733,
-        2990031680941532,
-        3525575450685976,
-        3115464054997928,
-        5013163946520532,
-        5021980577290543,
-        4768983379412424,
-        4920735443728553,
-        2532657528493225,
-        3196719601800403,
-        3055010243676982,
-        2702051172357962,
-        4865848716150975,
-        4736115876882209,
-        5225277751110623,
-        5449608320942747,
-        2974646440617114,
-        3748646387179734,
-        2408491232007601,
-        2249034797881376,
-        4628357293006879,
-        4095107308514835,
-        5161541240583472,
-        5241824515897518,
-        3636530159872538,
-        4174163830500914,
-        2250136993541662,
-        2819645227358665,
-        4091821119629350,
-        3627836608018469,
-        5348472982183237,
-        5425465776196148,
-        4157666190225850,
-        4626048344524478,
-        2385348872278839,
-        2654696203989079,
-        3653143495177272,
-        3023109374148133,
-        4988965160988481,
-        4890030725322404,
-        4641439896633800,
-        4845976437661335,
-        2721771379935405,
-        3041694099427543,
-        3197932662293539,
-        2487646003070376,
-        5034054265196197,
-        4641575860494006,
-        5008687381945789,
-        5628809657999677,
-        3093373428357435,
-        3654099392912842,
-        3049494162053807,
-        2366687105982011,
-        4837262355193384,
-        4177573363248025,
-        5344045407230666,
-        5559570087983516,
-        3494698663078169,
-        4068607896710075,
-        2434855350052256,
-        2363366155439933,
-        4203964058035745,
-        3697097653810202,
-        5099985232830119,
-        5159384230183859,
-        4033410907697102,
-        4483110893257795,
-        2109386485563688,
-        2601939240595365,
-        3779566528229410,
-        3178148163944243,
-        5316605801771457,
-        5374891463335319,
-        4654630145292873,
-        4903125005115201,
-        2550260718946210,
-        2970242888617916,
-        3218822578566815,
-        2857086070230591,
-        5051660141575509,
-        4773510947855542,
-        4853668322021025,
-        5267082143093927,
-        3174734469320642,
-        3428726756467110,
-        2596502083864479,
-        2651463570629973,
-        4697639812059331,
-        4369976759479186,
-        5165928549797304,
-        5234116257032497,
-        3244010415646628,
-        3950958674569540,
-        2763611206200497,
-        2506304948744355,
-        4364479603008919,
-        3807050293244446,
-        5025216697047456,
-        5552992347276337,
-        3908089399274926,
-        4465512668722507,
-        2362272952248115,
-        2709688292969656,
-        3802655066680482,
-        3177056572079162,
-        5156076432762824,
-        5419973587425061,
-        4323673922141913,
-        4800875121480759,
-        2298477522369203,
-        3036208619568847,
-        3337561781302167,
-        2894472418625980,
-        5214365179430446,
-        4945018387488171,
-        5080154431619371,
-        5399009580431671,
-        2679994502930070,
-        3262696608488890,
-        3185836556947627,
-        2858161690055076,
-        4833957913154601,
-        4479947517781804,
-        5159328527365940,
-        5512279679211698,
-        3195629218882604,
-        4547983822951873,
-        2351258374941239,
-        2986733817146716,
-        3511282067960343,
-        3126459305624362,
-        5008766705315665,
-        5034074265540783,
-        4777779472434761,
-        4917436506192040,
-        2543651973813675,
-        3186824668238930,
-        3041815969794997,
-        2713046691419724,
-        4859252317472957,
-        4753707391837858,
-        5231875357748447,
-        5449607918289178,
-        2990038932317467,
-        3737651673555028,
-        2396396201318065,
-        2256731647842081,
-        4616263201972254,
-        4112699091906068,
-        5161541777585328,
-        5247321268729773,
-        3651922785790619,
-        4160969959402928,
-        2244638898401567,
-        2821844787615946,
-        4079726894376996,
-        3639931101706151,
-        5346274630016068,
-        5435360441321780,
-        4170860061323836,
-        4615053093897788,
-        2387547090229048,
-        2650298828435415,
-        3639949489992886,
-        3038502537067943,
-        4984567785434688,
-        4901025170380324,
-        4651335635370569,
-        4841578256932374,
-        2729467156154926,
-        3031799165866071,
-        3183639011132578,
-        2500840276821289,
-        5026358354890404,
-        4654769328938551,
-        5015284854365885,
-        5626609963655227,
-        3105467385174461,
-        3643104679288265,
-        3039598154750767,
-        2375483601788220,
-        4822969375120935,
-        4190767100128154,
-        5346244967357130,
-        5563967597623451,
-        3510091288996122,
-        4052115624946490,
-        2428257877501856,
-        2366665227193662,
-        4191869832783392,
-        3710291525039003,
-        5097786746314022,
-        5167079871922867,
-        4048803667832785,
-        4473215288736449,
-        2109385814476585,
-        2599740754210469,
-        3767472034541729,
-        3192441815236405,
-        5312208426217664,
-        5388084797562135,
-        4668923662236363,
-        4895428021067583,
-        2557956629383587,
-        2961447466684220,
-        3204528927405855,
-        2869180966702401,
-        5045063877115091,
-        4786704281951287,
-        4860265525874593,
-        5264882582967206,
-        3184629268795589,
-        3415533019586853,
-        2582208432703519,
-        2660260200653911,
-        4688844390125760,
-        4386468897024787,
-        5169227487334072,
-        5237413986478256,
-        3262701442230309,
-        3938864449317058,
-        2755914087804593,
-        2510703397908260,
-        4351285866128790,
-        3821343675970079,
-        5024117588072480,
-        5560688123233200,
-        3922382647651760,
-        4452318663406921,
-        2361172635315252,
-        2708589318212536,
-        3785063283289248,
-        3193549246626748,
-        5152778568967879,
-        5432067409893028,
-        4333569526792155,
-        4792078894240693,
-        2305073652743477,
-        3030711732518607,
-        3323268264358806,
-        2907666692507967,
-        5206669268993581,
-        4959311367429420,
-        5091149547766188,
-        5393511619770421,
-        2693187971374870,
-        3249503140044217,
-        3174841172234538,
-        2866958051643685,
-        4825162357003431,
-        4495340143699630,
-        5162627464902709,
-        5514478031378224,
-        3211021710582830,
-        4540287107339582,
-        2355655616277945,
-        2982336575941852,
-        3496988551017110,
-        3138553933529771,
-        5004369464110671,
-        5047267599767600,
-        4787675211171658,
-        4913038057027494,
-        2555745796544045,
-        3175830223049808,
-        3027522184416308,
-        2724042210350414,
-        4851556407167163,
-        4771298906793635,
-        5237373318540768,
-        5449607381417753,
-        3006530935776540,
-        3727756471558098,
-        2384301170759601,
-        2264428497671713,
-        4604169110937757,
-        4129191229451797,
-        5162641691866160,
-        5252818021431084,
-        3666216034298524,
-        4147776222653871,
-        2239140937610271,
-        2824044481959882,
-        4067632534907043,
-        3653125107021608,
-        5344076412066627,
-        5445255106316467,
-        4185153444049597,
-        4604057977620026,
-        2389745308310458,
-        2645901587230551,
-        3626755484677429,
-        3052796054011304,
-        4981270055857470,
-        4910919969723812,
-        4661231240020682,
-        4836080430358037,
-        2738262444002224,
-        3021904232304726,
-        3170444871599266,
-        2514034550703274,
-        5018662310235810,
-        4666863285624249,
-        5020782680940477,
-        5624410269310521,
-        3117561207904832,
-        3633209611640136,
-        3029702147447855,
-        2383180585835581,
-        4809775772458661,
-        4202861325380507,
-        5348444661701450,
-        5568364973045659,
-        3525483914914202,
-        4036722730593080,
-        2421660405082657,
-        2369964298947518,
-        4179775607531167,
-        3724584907764636,
-        5096687771556646,
-        5175875025420850,
-        4063096916209747,
-        4462220172458558,
-        2110484655017259,
-        2596442756197925,
-        3755377675071648,
-        3206735466397367,
-        5307811185012798,
-        5401278265875608,
-        4683217179048780,
-        4888830682865340,
-        2564552893975332,
-        2953751422160699,
-        3189135898834718,
-        2881275863043268,
-        5038467612654800,
-        4799897616178104,
-        4865763218231457,
-        5261583645430308,
-        3194524068139336,
-        3403438928552229,
-        2567914647324831,
-        2669056830546777,
-        4680048833843518,
-        4401861522942739,
-        5171427047460664,
-        5240711716054959,
-        3280292957186086,
-        3927869601474624,
-        2749316481036466,
-        2516201224482212,
-        4336992617620885,
-        3835637058695585,
-        5023018613315104,
-        5569483276731056,
-        3937775407787569,
-        4439124658091206,
-        2360072452600118,
-        2708589855083192,
-        3767471499898143,
-        3210041786825662,
-        5149480839390661,
-        5444161232492069,
-        4342365619683421,
-        4784382044410675,
-        2311669917335351,
-        3025214845468238,
-        3307875370005398,
-        2919761454631105,
-        5200072870315436,
-        4972504701656237,
-        5102144664044076,
-        5389113036388147,
-        2705281928322967,
-        3236309537381688,
-        3163845921739178,
-        2875754413101094,
-        4816366800852134,
-        4509633123641007,
-        5165926402439349,
-        5515576871916974,
-        3227513713910960,
-        4533689769137340,
-        2360052857614523,
-        2977939200519387,
-        3483794545701526,
-        3150648695653037,
-        4998872711146957,
-        5059361422235569,
-        4797570950039498,
-        4909739253708581,
-        2566740107646767,
-        3165935289488335,
-        3014327910665396,
-        2735037729281232,
-        4843860496861368,
-        4787790909990437,
-        5242871413550815,
-        5448507467136152,
-        3023022939104669,
-        3716761892151120,
-        2372206274287794,
-        2272125347632546,
-        4592075019903132,
-        4146783012842902,
-        5162642228736815,
-        5257215262635563,
-        3681608660216477,
-        4134582351555885,
-        2234742488315936,
-        2827343553713995,
-        4056637821282594,
-        3665219600709418,
-        5341878059899330,
-        5454050259814451,
-        4198347315016382,
-        4594162372969911,
-        2391943526260668,
-        2641504346025687,
-        3613561345144115,
-        3067089705303338,
-        4976872680303676,
-        4920814903153957,
-        4671126844670795,
-        4831682249629076,
-        2747057866067122,
-        3012009432960980,
-        3156151220438305,
-        2527228824454315,
-        5010966265712289,
-        4678957108223291,
-        5026280507515069,
-        5622210574965943,
-        3130754542131906,
-        3623314409643206,
-        3020905785859375,
-        2391977081510719,
-        4796582304013988,
-        4214955550632732,
-        5350644221827913,
-        5571662836708890,
-        3541976052459931,
-        4021329970457270,
-        2416162444160162,
-        2373263370701375,
-        4167681248061086,
-        3737778778862366,
-        5094489285171621,
-        5183570667290930,
-        4077390298935509,
-        4451225056180668,
-        2111583495689004,
-        2594244269813029,
-        3743283181383967,
-        3221029117689401,
-        5303413809590077,
-        5414471599971352,
-        4697510830209997,
-        4881133833035322,
-        2572248804412582,
-        2944956000227003,
-        3173742870263710,
-        2893370759515205,
-        5031871348063309,
-        4811991572994874,
-        4872360556433825,
-        5259384219521187,
-        3204418867614282,
-        3390245325889700,
-        2553620861814943,
-        2677853460439771,
-        4671253411909948,
-        4418353660357396,
-        5173626473369400,
-        5242909934003885,
-        3298983983769640,
-        3915775376222270,
-        2742718874399411,
-        2520599673777317,
-        4323799014958612,
-        3849930441421218,
-        5021919638557727,
-        5577178918601135,
-        3952068656295474,
-        4424831141147716,
-        2358972269885112,
-        2707491014543928,
-        3749879716637982,
-        3226534327024449,
-        5146182975595715,
-        5456254920742309,
-        4351161712705887,
-        4775585817170609,
-        2318266181927225,
-        3018618446790222,
-        3292482341434389,
-        2932955862730819,
-        5193476337419690,
-        4985698035751982,
-        5113139914408621,
-        5383615075595825,
-        2718475396898712,
-        3224215580564791,
-        3153950048653866,
-        2885650151968679,
-        4807571244700836,
-        4525025749558833,
-        5170324717386164,
-        5516675578237997,
-        3244005717238961,
-        4525993053525049,
-        2364450098950973,
-        2974641471073370,
-        3469501162975893,
-        3162743323689518,
-        4995574981569738,
-        5071455244834611,
-        4806367177279691,
-        4905340804544036,
-        2578833930377136,
-        3154940844430285,
-        3000033991068852,
-        2746033114125393,
-        4837264098052406,
-        4805382424946214,
-        5248369374343135,
-        5448506930133528,
-        3039514942563742,
-        3706866690154318,
-        2361210755357107,
-        2279822197462178,
-        4579980794650907,
-        4164374662016407,
-        5163742277235119,
-        5262712015467819,
-        3695901774506782,
-        4120288968830124,
-        2230344039021601,
-        2829543248058059,
-        4044543461812513,
-        3677314094397099,
-        5339679707601088,
-        5463944924809012,
-        4212640697742143,
-        4583167256823093,
-        2395241255969599,
-        2637106970603094,
-        3600367339828658,
-        3082482733874347,
-        4973574816508730,
-        4930709702497318,
-        4682122095035468,
-        4826184423054483,
-        2755853153914420,
-        3002114499399635,
-        3142957080774049,
-        2541522475746348,
-        5004369732816544,
-        4692150576667837,
-        5031778333958589,
-        5618911503211189,
-        3142848498948932,
-        3613419341864132,
-        3011009778556464,
-        2401873088944703,
-        4783388701351715,
-        4228149287381661,
-        5352843781954248,
-        5576060212130970,
-        3557368678377884,
-        4004837698693812,
-        2409564971610019,
-        2376562442455359,
-        4155587022808861,
-        3752072161587999,
-        5093390310414244,
-        5190166797402290,
-        4091683547443414,
-        4441329451530682,
-        2113781847857326,
-        2590946137582756,
-        3731188822044959,
-        3235322634632635,
-        5299016434167483,
-        5426565556788248,
-        4710704835394510,
-        4873436983205176,
-        2581044226477607,
-        2936160578293434,
-        3159449219102621,
-        2905465521638343,
-        5025275083603019,
-        4825184907090620,
-        4877858248790561,
-        5257184793743138,
-        3214313666958029,
-        3378151234855075,
-        2539327210522911,
-        2687749467873757,
-        4662457855758777,
-        4434845797902997,
-        5175825899409207,
-        5246207663580589,
-        3317675010353321,
-        3903681016752060,
-        2736121267631285,
-        2524998122941349,
-        4309505766581780,
-        3864223689928995,
-        5020820529451550,
-        5583775048712367,
-        3967461416431155,
-        4411637135832129,
-        2358971464580154,
-        2706392039786808,
-        3731188421618974,
-        3243026867354307,
-        5142885245887297,
-        5468348743210150,
-        4359957805597280,
-        4767889101558319,
-        2325961958146875,
-        3013121559739852,
-        3277089312863253,
-        2946150136481732,
-        5186879938741545,
-        4998891369978799,
-        5124135030686509,
-        5378117114803504,
-        2731668865474585,
-        3211022112119990,
-        3142954663940906,
-        2894446513557288,
-        4798775688549667,
-        4540418241259059,
-        5173623654922804,
-        5517774418776748,
-        3259398209070387,
-        4519395849540535,
-        2369946717697600,
-        2970244095650905,
-        3455207646163733,
-        3175937463222703,
-        4991177606147143,
-        5083549067302580,
-        4816262916016459,
-        4900942489597218,
-        2590927752976434,
-        3145045910868811,
-        2986839717317940,
-        2757028633056083,
-        4829568187746612,
-        4821874428143015,
-        5254966980980830,
-        5448506527479575,
-        3056006945891871,
-        3695872110878411,
-        2350215236295348,
-        2288618558919714,
-        4566787191988506,
-        4180866799562135,
-        5163742814105646,
-        5267109256541227,
-        3711294534642463,
-        4107095097732266,
-        2225945455509667,
-        2831742808184395,
-        4032449102473632,
-        3689408453998253,
-        5337481489651518,
-        5472739944089141,
-        4225834568840128,
-        4572172140545203,
-        2398538985678529,
-        2632709729398357,
-        3586073822885298,
-        3096776385035436,
-        4969177441085880,
-        4940604635927463,
-        4690918188057804,
-        4821786242456595,
-        2764648441761590,
-        2992219700055889,
-        3129762941240737,
-        2554716749497261,
-        4996673822510879,
-        4704244533353535,
-        5037276294750781,
-        5616711808866484,
-        3156041833307079,
-        3603524274084930,
-        3002213282750257,
-        2410669584619968,
-        4770195233038113,
-        4240243512634014,
-        5355043342211783,
-        5579358210011930,
-        3572761438513693,
-        3989444938558002,
-        2404067010687652,
-        2379861514209215,
-        4143492797687580,
-        3766365544313632,
-        5092291335656739,
-        5197862439272371,
-        4105976930038103,
-        4430334335252791,
-        2114880688528816,
-        2587648139570212,
-        3719094328357278,
-        3249616285793725,
-        5294619192831417,
-        5438659379256217,
-        4724998352337998,
-        4866839645002934,
-        2588740136914729,
-        2927365156359736,
-        3144056190531613,
-        2917560417979209,
-        5018678819142728,
-        4837278729689662,
-        4883355941147425,
-        5253885721988385,
-        3225307978060624,
-        3364957632192674,
-        2526132936772000,
-        2696546097766750,
-        4653662433825335,
-        4450238423820950,
-        5179124971163446,
-        5249505527243820,
-        3335266525309098,
-        3892686303127354,
-        2729523526776630,
-        2530496083733285,
-        4296312029701779,
-        3878517072785701,
-        5019721554694046,
-        5591470690451376,
-        3981754664808116,
-        4397343618888639,
-        2358970659275068,
-        2706392576657720,
-        3713596504010141,
-        3259519407553221,
-        5140687027937855,
-        5479343054181414,
-        4367654521209568,
-        4760192251859374,
-        2333657600148670,
-        3007624672689611,
-        3261696284292117,
-        2959344410363718,
-        5180283539932455,
-        5012084704074545,
-        5134030769554348,
-        5372619019793326,
-        2744862333919386,
-        3197828509457588,
-        3131959279096747,
-        2904342386642600,
-        4789980132398370,
-        4554711221331381,
-        5176922592459443,
-        5518873259184300,
-        3275890212398388,
-        4511698999710517,
-        2375443470530626,
-        2965846854446167,
-        3440914129220373,
-        3188032225345840,
-        4986780364811205,
-        5095642755683894,
-        4825059143256522,
-        4897643552060449,
-        2604121087334708,
-        3134051465679689,
-        2973645443435957,
-        2769123529396948,
-        4821872143223090,
-        4838366431471017,
-        5260465075990877,
-        5447406478979991,
-        3073598460847648,
-        3685976908881481,
-        2339219717233590,
-        2296315408880546,
-        4554693100954009,
-        4197359071325464,
-        5164842728386221,
-        5271506497745579,
-        3725587648932639,
-        4093901226634280,
-        2222646517974436,
-        2835042014156362,
-        4020354877221279,
-        3702602459313710,
-        5336382649111996,
-        5481535097455926,
-        4239028439806913,
-        4561177024267313,
-        2402936226884164,
-        2628312488324563,
-        3572879817569841,
-        3112169413737517,
-        4965879577290934,
-        4950499435270952,
-        4700813926925644,
-        4816288550099858,
-        2774543241105464,
-        2982324900712271,
-        3116568667489826,
-        2569010400789294,
-        4988977777987358,
-        4716338490170306,
-        5042774121325372,
-        5613412737111603,
-        3169235167534153,
-        3592529694678080,
-        2993416787075122,
-        2419465946077504,
-        4757001630375840,
-        4252337737886239,
-        5357243036555845,
-        5582656073806234,
-        3588154064431645,
-        3972952801012273,
-        2399668427306533,
-        2383160586094399,
-        4131398572435355,
-        3779559415411361,
-        5091192360768290,
-        5205558081011380,
-        4120270312763864,
-        4419339353192629,
-        2118178418238002,
-        2585449653185572,
-        3706999834669470,
-        3263909937085758,
-        5291321329036471,
-        5450753335941914,
-        4738192491871438,
-        4859142795172916,
-        2597535424761898,
-        2919669246053943,
-        3128663027742750,
-        2929655180233418,
-        5013182066310213,
-        4849372552157633,
-        4888853633373089,
-        5250586784451360,
-        3235202911622226,
-        3352863541157921,
-        2512938662890016,
-        2706442239287390,
-        4644866877674165,
-        4465631183956631,
-        5181324397072053,
-        5251703745192620,
-        3353957552023723,
-        3880592078006072,
-        2724025431636536,
-        2534894398679589,
-        4282018781193874,
-        3892810321293606,
-        5018622445718813,
-        5598066954911408,
-        3996048047533749,
-        4384149747790652,
-        2358969988187710,
-        2705293601900727,
-        3696004720618908,
-        3277111459379783,
-        5137389164142781,
-        5490337365021608,
-        4376450614232033,
-        4751396024619308,
-        2342452887995968,
-        3001028274011593,
-        3247402767348885,
-        2972538684114631,
-        5174786652882214,
-        5025278172519091,
-        5145025885701164,
-        5367121059001005,
-        2759155314123035,
-        3185734552640563,
-        3122063406011436,
-        2913138613882409,
-        4781184576247200,
-        4570103847118135,
-        5180221529995954,
-        5519972099722795,
-        3292382215726518,
-        4504002284098099,
-        2382039735122629,
-        2962548990651477,
-        3426620612277141,
-        3201226365010097,
-        4982383123606210,
-        5107736578151736,
-        4834954882124490,
-        4893245237113505,
-        2616214910065078,
-        3124156666335943,
-        2960451035467318,
-        2780119048458837,
-        4815275744545200,
-        4854858434798891,
-        5265963036783067,
-        5446306564698135,
-        3090090464306721,
-        3674982329474630,
-        2328224198171832,
-        2304012258710306,
-        4542599009919384,
-        4214950720367897,
-        5165942776884523,
-        5275903738818859,
-        3740980408937376,
-        4080707489754151,
-        2219347446090533,
-        2837241574282825,
-        4008260517751326,
-        3714696818783664,
-        5334184296944698,
-        5490330250953783,
-        4252222310904897,
-        4550181908118192,
-        2406233822375238,
-        2623915247119826,
-        3559685812385329,
-        3127562576526254,
-        4962581847582644,
-        4959294857073194,
-        4710709665662539,
-        4810790723525266,
-        2783338663170362,
-        2972429967281868,
-        3103374527956642,
-        2583304186168110,
-        4981281733463836,
-        4727332801141572,
-        5048272082117563,
-        5610113531139123,
-        3182428635978955,
-        3582634626898877,
-        2984620291269044,
-        2429361953511616,
-        4742708516085663,
-        4264431963138592,
-        5359442596682052,
-        5585954071818010,
-        3603546690349598,
-        3957560040876463,
-        2395269978012071,
-        2387559169476158,
-        4119304347183131,
-        3793852798136994,
-        5090093386010785,
-        5212154345471413,
-        4134563695489625,
-        4409443748542515,
-        2120376770406068,
-        2582151655173155,
-        3694905340981661,
-        3279302965656768,
-        5286923953613877,
-        5462847158540955,
-        4751386631273806,
-        4851445945342770,
-        2606330846826796,
-        2910873690033718,
-        3114369510668318,
-        2942849588202059,
-        5006585667501122,
-        4861466508974403,
-        4894351459947680,
-        5248387358542112,
-        3246197222593749,
-        3339669938495520,
-        2498644877511329,
-        2715238869180383,
-        4636071321522995,
-        4482123321371160,
-        5183523957198388,
-        5253901963141420,
-        3372648578607404,
-        3868497852753590,
-        2718527336627386,
-        2540392359471525,
-        4267725666903826,
-        3907103704019111,
-        5018622982589084,
-        5605762596650417,
-        4010341296041781,
-        4369856230847162,
-        2360068694641473,
-        2704194761361590,
-        3677313425599900,
-        3293603999578697,
-        5134091300216763,
-        5501331541643945,
-        4384147329713377,
-        4742599797379243,
-        2350148529866691,
-        2995531386961351,
-        3232009738777749,
-        2985732957865545,
-        5168190119986468,
-        5037371994987061,
-        5154921624568876,
-        5361623098208556,
-        2772348782698780,
-        3172541084326961,
-        3112167532926253,
-        2923034487098793,
-        4772389020095903,
-        4584396827190585,
-        5184619979291313,
-        5521070940261291,
-        3308874219054519,
-        4497405080113586,
-        2387536353868999,
-        2958151749446867,
-        3412327229551509,
-        3213320992915634,
-        4979085394029120,
-        5118730889123002,
-        4843751109364553,
-        4888846787948832,
-        2629408244423223,
-        3113162221146821,
-        2947256627498679,
-        2792213944799701,
-        4807579834239407,
-        4871350303778092,
-        5271461131792985,
-        5445206650416151,
-        3107681979262626,
-        3665087261695427,
-        2318328190869050,
-        2312808620167842,
-        4529405273170455,
-        4231442992131354,
-        5167042825382698,
-        5280300980023212,
-        3755273657445280,
-        4067513618656165,
-        2216048374337831,
-        2840540780254792,
-        3996166292499102,
-        3727890824099249,
-        5333085456405176,
-        5498025892692793,
-        4265416316220609,
-        4539186791840302,
-        2411730575339593,
-        2619517871697360,
-        3545392161224370,
-        3142955605097391,
-        4960383495415474,
-        4969189656416555,
-        4720605404530379,
-        4806392542796177,
-        2794332974272956,
-        2961435656310474,
-        3090180388423331,
-        2597597837329071,
-        4973585688940315,
-        4739426757827271,
-        5053769908692026,
-        5606814459515314,
-        3195621970337101,
-        3572739425033147,
-        2975823795593909,
-        2438158449186880,
-        4729515047641118,
-        4276526188390817,
-        5361642156808386,
-        5589251935481114,
-        3618939316267678,
-        3941067769244077,
-        2390871394500008,
-        2390858241230269,
-        4106110476085274,
-        3808146180862499,
-        5088994277035552,
-        5218750475582518,
-        4148856943866458,
-        4398448632264626,
-        2123674634332854,
-        2579953168788386,
-        3682810981511710,
-        3293596616817857,
-        5283626223905587,
-        5474941115226524,
-        4765680148217294,
-        4843749095512625,
-        2616225780519469,
-        2902078268100020,
-        3098976347879583,
-        2954944350325196,
-        4999989403040832,
-        4873560331442246,
-        4899849152304416,
-        5245088421004960,
-        3257191533696343,
-        3326476335964190,
-        2486550115257250,
-        2725134876483423,
-        4627275899589426,
-        4497515947289112,
-        5186822894734771,
-        5257199826804524,
-        3390240093563180,
-        3856403493283380,
-        2713029107269693,
-        2544790674417956,
-        4253432418526994,
-        3921396952395944,
-        5017523873613723,
-        5611259215264818,
-        4024634544418614,
-        4356662225531576,
-        2361167400964163,
-        2704195298232629,
-        3659721642208796,
-        3311196051536330,
-        5131893082267193,
-        5512325852615210,
-        4392943422735840,
-        4734903081766954,
-        2358943817713989,
-        2988935122632133,
-        3216616710206742,
-        2998927231616458,
-        5161593721308451,
-        5050565329213879,
-        5164817229218987,
-        5356125137547180,
-        2786641762771356,
-        3159347481664559,
-        3102271659709870,
-        2932930225966377,
-        4763593463944734,
-        4598689941480635,
-        5187918916827824,
-        5521070134954283,
-        3325366222382648,
-        4489708364501169,
-        2395232130088650,
-        2953754508242128,
-        3398033712608150,
-        3226515132448819,
-        4974688018606525,
-        5129725199963069,
-        4852547470691400,
-        4884448473002016,
-        2642601578650297,
-        3102167775957698,
-        2934062353616825,
-        2804308975358293,
-        4800983301343789,
-        4886742795478190,
-        5276959226802903,
-        5444106736134167,
-        3124173982590626,
-        3654092682288449,
-        2308432183435196,
-        2321604981625378,
-        4517311182135959,
-        4247935129676955,
-        5168142873880873,
-        5284698221227565,
-        3770666283363232,
-        4053220235930532,
-        2213848814081960,
-        2842740474599111,
-        3984071933160094,
-        3739985317786930,
-        5330887104106806,
-        5505721534431803,
-        4278610187187393,
-        4528191675562413,
-        2416127682327244,
-        2615120630492621,
-        3532198155908914,
-        3158348633799472,
-        4957085631620528,
-        4977985078218925,
-        4729401497552714,
-        4800894850439313,
-        2804227773616830,
-        2951540856966856,
-        3076986114541348,
-        2611891622838831,
-        4966989155913626,
-        4751520714643914,
-        5059267869484217,
-        5603515253542706,
-        3208815438781774,
-        3561744845626169,
-        2968126811415607,
-        2448054456489920,
-        4715221933350941,
-        4288620279294371,
-        5364941362780096,
-        5591450421865115,
-        3634331942185631,
-        3925675009108267,
-        2386472945337002,
-        2394157312984380,
-        4094016250964122,
-        3822439429370404,
-        5087895302278047,
-        5225346605824696,
-        4162050814964442,
-        4387453650204464,
-        2128071875669688,
-        2576655170776097,
-        3669616976327198,
-        3308989645388866,
-        5279228848482993,
-        5485935560284445,
-        4778874287619661,
-        4836052245682608,
-        2626120579863342,
-        2893282846166450,
-        3084682696718623,
-        2968138758293836,
-        4993393138580542,
-        4885654154041289,
-        4905346978878879,
-        5241789483467808,
-        3268185844667865,
-        3314382244929437,
-        2473355841375267,
-        2735031018135262,
-        4618480343438256,
-        4512908573206937,
-        5189022454860978,
-        5259398044753197,
-        3408931254364461,
-        3844309268031026,
-        2708630523888447,
-        2550288635210020,
-        4239139170019089,
-        3935690335121449,
-        5017524410483866,
-        5617855479593652,
-        4038927792926646,
-        4342368842936886,
-        2362266107417798,
-        2703096323475764,
-        3641030213103132,
-        3327688591735116,
-        5129694730099894,
-        5522220651827500,
-        4400640138348128,
-        4726106854526761,
-        2368838482971335,
-        2983438235581891,
-        3201223681635606,
-        3013221017126218,
-        5154997188412578,
-        5062659151681849,
-        5174712968086826,
-        5350627176754731,
-        2800934742975005,
-        3146154013219758,
-        3092375786624688,
-        2942826099051817,
-        4754797907793565,
-        4612982921421886,
-        5191217854364335,
-        5521069463733804,
-        3341858225710649,
-        4482011648888880,
-        2401828260462796,
-        2949357132950862,
-        3383740195664918,
-        3238609760354355,
-        4971390288898363,
-        5140719510803263,
-        4861343697931463,
-        4880050023837216,
-        2656894424636218,
-        3092272976745024,
-        2921967457275963,
-        2815304360071381,
-        4793287391038124,
-        4903234798675120,
-        5283556833440469,
-        5443006687634327,
-        3141765497546403,
-        3643097968794942,
-        2298536041783614,
-        2329301697368482,
-        4504117579473559,
-        4265526778850460,
-        5169242788161319,
-        5287995950672942,
-        3784959531871264,
-        4040026499050275,
-        2211649388175018,
-        2846039546353477,
-        3970878062062366,
-        3753179188884787,
-        5329788397785012,
-        5513417176301757,
-        4290704546657601,
-        4517196559284524,
-        2421624435291470,
-        2610723389287883,
-        3519004016375603,
-        3173741662370608,
-        4953787767694511,
-        4986780500152239,
-        4739297236289609,
-        4795397158082449,
-        2814122573091647,
-        2941645923405509,
-        3063791975008165,
-        2626185273999919,
-        4959293111390106,
-        4762515025484108,
-        5064765696058679,
-        5599116670159923,
-        3223108284636623,
-        3551849777847095,
-        2960429693150650,
-        2456850817947455,
-        4702028330688669,
-        4300714504546596,
-        5367140922906302,
-        5593648773900187,
-        3650824079731359,
-        3909182871562538,
-        2383173873452971,
-        2398555896366395,
-        4080822514083994,
-        3835633300468133,
-        5087895839148318,
-        5230843224308154,
-        4176344197559129,
-        4376458534057647,
-        2132469251224122,
-        2574456550173728,
-        3657522482639518,
-        3323283162332099,
-        5275930984688047,
-        5496929871124638,
-        4790968915525324,
-        4828355395983536,
-        2636015513556016,
-        2884487424232881,
-        3069289668147488,
-        2981333032175820,
-        4987896251530300,
-        4896648464881483,
-        4910844671235614,
-        5238490545930656,
-        3279180155639386,
-        3301188776484764,
-        2461260945034405,
-        2744927025438302,
-        4609684787418159,
-        4528301198993818,
-        5191221880769456,
-        5260496885291694,
-        3427622280948141,
-        3832215042778544,
-        2703132294530881,
-        2555786596001955,
-        4224846055729041,
-        3949983583629355,
-        5017524813136281,
-        5624451609704758,
-        4053221175652278,
-        4328075325993397,
-        2364464325368136,
-        2701997348719026,
-        3622338918084125,
-        3345280509344077,
-        5127496512150452,
-        5532115451039790,
-        4408336719742814,
-        4717310627286696,
-        2378733282446281,
-        2976841836903873,
-        3186930164692247,
-        3026415290877259,
-        5149500301231392,
-        5074753108367547,
-        5185708218451369,
-        5344029704334379,
-        2816327234675230,
-        3134060056402860,
-        3082479913408433,
-        2952721837919401,
-        4746002351642269,
-        4627275901494336,
-        5194516791900718,
-        5522168438489901,
-        3358350229038777,
-        4474314933276463,
-        2409523902464591,
-        2944959891746123,
-        3369446678721559,
-        3251803900018611,
-        4966993047693497,
-        5151713821774402,
-        4870139925171525,
-        4875651708890272,
-        2670087758994363,
-        3081278531555901,
-        2908773049176253,
-        2827399256412372,
-        4786690858142379,
-        4918627290244145,
-        5289054928450386,
-        5440807261724440,
-        3159357012633379,
-        3632103389387964,
-        2289739545977665,
-        2338098058826145,
-        4490923842593558,
-        4282019050482844,
-        5170342836659494,
-        5291293680249392,
-        3799252780379168,
-        4025733116455714,
-        2210549339678123,
-        2848239240697796,
-        3958783702592286,
-        3765273548354740,
-        5328689557245490,
-        5521112818040639,
-        4303898551842240,
-        4506201577224363,
-        2427121054037969,
-        2606326148083145,
-        3504710499432373,
-        3189134825159345,
-        4951589281309613,
-        4994476276108977,
-        4748093463529671,
-        4789899331638929,
-        2825116884194369,
-        2931751124061762,
-        3050597701257255,
-        2640479059378607,
-        4951597066866713,
-        4773509470673103,
-        5070263656850870,
-        5595817598405044,
-        3236301618994768,
-        3540855198440117,
-        2952732708972476,
-        2466746825250494,
-        4687735216529564,
-        4311709218171173,
-        5369340483032508,
-        5595847260284060,
-        3666216839736095,
-        3892690599799080,
-        2379874801700013,
-        2401854968120634,
-        4068728154614042,
-        3849926683193765,
-        5086796864390684,
-        5237439488767932,
-        4189538068656984,
-        4365463551997486,
-        2136866492560699,
-        2571158552161439,
-        3645427988951711,
-        3338676325252036,
-        5272633120893229,
-        5507924316182431,
-        4804163055058762,
-        4820658546153391,
-        2645910313030961,
-        2875692002299311,
-        3054996016855457,
-        2993427794299084,
-        4981299987070138,
-        4907642910070350,
-        4916342363592350,
-        5234092096896800,
-        3290174600959708,
-        3287995173822363,
-        2449166182780326,
-        2754823166959197,
-        4600889365484718,
-        4542594313283867,
-        5194520952523438,
-        5262695103109167,
-        3446313307531694,
-        3821220329153966,
-        2699833222777540,
-        2560184910948514,
-        4210552807221137,
-        3964276966354859,
-        5017525349875224,
-        5629948228319032,
-        4066414912401462,
-        4314881454895539,
-        2366662543449547,
-        2701998019807921,
-        3604747134693021,
-        3362872561170638,
-        5125298159852082,
-        5542010250252208,
-        4417132946851933,
-        4709613911674407,
-        2388627947703499,
-        2971345084071359,
-        3171537136121240,
-        3040708942038219,
-        5142903768335647,
-        5085747419338686,
-        5195603823101480,
-        5338531743673004,
-        2830620214878878,
-        3120866587958186,
-        3072584040323123,
-        2962617711004841,
-        4737206795491100,
-        4641569015653314,
-        5198915241064876,
-        5521068255772590,
-        3374842232366778,
-        4467717729291950,
-        2417219678684113,
-        2940562650541513,
-        3355153161647256,
-        3264998039551795,
-        4963695183898679,
-        5161608620986820,
-        4878936286629315,
-        4871253394074400,
-        2684380604849212,
-        3070284220584507,
-        2896678152835392,
-        2839494286970964,
-        4778994947836714,
-        4934019781944243,
-        5294552889242448,
-        5439707347573272,
-        3175849015961379,
-        3622208321608890,
-        2280942915953859,
-        2346894420283680,
-        4477730240062230,
-        4298511188028445,
-        5171442885157541,
-        5294591409694642,
-        3814645406166176,
-        4012539379575457,
-        2209449291181357,
-        2850438800824386,
-        3945589965712287,
-        3777368042042548,
-        5327590716705968,
-        5527708948151746,
-        4317092422940095,
-        4495206461077546,
-        2433717318629843,
-        2601928906878534,
-        3491516359899062,
-        3204527853730481,
-        4948291417514795,
-        5002172186283443,
-        4756889690769733,
-        4784401639282065,
-        2836111195165890,
-        2920756813221440,
-        3038503073220776,
-        2654772710539694,
-        4943901022343192,
-        4784503915731026,
-        5075761483425204,
-        5591419015022261,
-        3250594599067345,
-        3530960265009843,
-        2945035724925246,
-        2476642698335933,
-        4674541748085020,
-        4323803443292325,
-        5372639689004217,
-        5598045746536605,
-        3681609465654047,
-        3877297839663271,
-        2376575864033967,
-        2405153905657144,
-        4055534417864986,
-        3864220065919398,
-        5086797401129755,
-        5242936107251263,
-        4202732073972695,
-        4354468569937325,
-        2141263733897277,
-        2568960065776798,
-        3632233983636256,
-        3354069353823044,
-        5269335391184940,
-        5517819249612576,
-        4817357194461129,
-        4812961830540975,
-        2656904624133554,
-        2866896714714541,
-        3040702365694371,
-        3006622068049996,
-        4974703588392120,
-        4918637220910545,
-        4922939701794461,
-        5230793159359521,
-        3302268423559005,
-        3274801571159834,
-        2437071420526120,
-        2764719174262235,
-        4592093809333550,
-        4557986939070748,
-        5197819890059693,
-        5263793943647665,
-        3465004334115246,
-        3808026592404781,
-        2695434505047751,
-        2565682871740577,
-        4196259558844433,
-        3978570214862764,
-        5017525752527639,
-        5634345469392314,
-        4080708295127093,
-        4300587937952050,
-        2369960273027405,
-        2700899045182255,
-        3586055705456286,
-        3379365101369550,
-        5123099807684913,
-        5550805537836593,
-        4424829662464347,
-        4700817684565287,
-        2398522612960717,
-        2964748685393468,
-        3157243619046808,
-        3053903215789130,
-        5137406881285407,
-        5096741730178880,
-        5205499561969319,
-        5331934271252780,
-        2846012706579103,
-        3107673119513385,
-        3063787678734645,
-        2971413938244648,
-        4728411239339932,
-        4654762484097860,
-        5202214178601259,
-        5521067584682927,
-        3391334235694778,
-        4460021013810606,
-        2426014832182610,
-        2936165409336902,
-        3340859644703896,
-        3278192179085107,
-        4960397454321590,
-        5171503285981382,
-        4887732513869378,
-        4865755567499552,
-        2698673450835133,
-        3059289775395385,
-        2884583256363586,
-        2851589183442898,
-        4771298903313321,
-        4949412273513268,
-        5300050984252237,
-        5437507921663257,
-        3193440530917284,
-        3611213742201912,
-        2272146420147910,
-        2355690781741344,
-        4464536637399958,
-        4313903813946398,
-        5172542799437859,
-        5297889139270964,
-        3828938654674080,
-        3998246131067552,
-        2208349242684590,
-        2852638495168832,
-        3933495606373279,
-        3790561913140277,
-        5326491876166318,
-        5534305212480581,
-        4329186916628030,
-        4484211344799786,
-        2440313449003989,
-        2597531665673796,
-        3477222842955832,
-        3219920882301617,
-        4946093065347626,
-        5010967608216629,
-        4766785429637572,
-        4778903946925201,
-        2848205017896387,
-        2910862013877821,
-        3025308799469866,
-        2670165873459502,
-        4937304489447576,
-        4794398714943316,
-        5081259444217266,
-        5587020297552822,
-        3263787933294289,
-        3519965685602865,
-        2937338606529345,
-        2486538705638972,
-        4660248633794972,
-        4334798156916774,
-        5374839249130295,
-        5599144721292574,
-        3697002091571999,
-        3860805702117542,
-        2374376303909040,
-        2409552489039159,
-        4042340680984987,
-        3877413802799398,
-        5086797803782298,
-        5247333214106689,
-        4215925944939606,
-        4343473453659436,
-        2146760620948159,
-        2565662067895581,
-        3620139489948449,
-        3368362870766404,
-        5266037527390122,
-        5527714183173666,
-        4830551333994439,
-        4805264980710960,
-        2667899069322803,
-        2858101292780971,
-        3026408714533412,
-        3019816476018635,
-        4969206835428663,
-        4929631531750611,
-        4928437528368924,
-        5226394710194593,
-        3313262734530526,
-        3261607968628505,
-        2424976524054313,
-        2774615315783129,
-        4582198741554606,
-        4573379564988700,
-        5200019450316971,
-        5264892784186035,
-        3482595983157806,
-        3795932501370027,
-        2692135299076937,
-        2570081320904993,
-        4180866798708754,
-        3992863463370541,
-        5017526155179926,
-        5639842222093116,
-        4095001677852852,
-        4286294555226289,
-        2372158491108688,
-        2699800204643374,
-        3567364410437279,
-        3396957018978383,
-        5120901455517615,
-        5560700337179955,
-        4432526378076633,
-        4692021457325223,
-        2409516789845711,
-        2958152421064250,
-        3141850590475801,
-        3068197001167946,
-        5130810348389662,
-        5108835552646850,
-        5215395300837030,
-        5325336798832557,
-        2860305686782751,
-        3094479651199783,
-        3053891671431863,
-        2981309677112359,
-        4719615683188763,
-        4669055464039109,
-        5206612627765417,
-        5519967401965489,
-        3407826373240634,
-        4452324432416046,
-        2434809985812180,
-        2931768168263363,
-        3327665639388313,
-        3290286806990515,
-        4957099590526900,
-        5181398085193673,
-        4895429363699391,
-        4861357252552609,
-        2712966296689854,
-        3048295464555063,
-        2872488360022725,
-        2863684079783889,
-        4764702370417705,
-        4964804765213493,
-        5305549079262026,
-        5435308495753242,
-        3211032045873060,
-        3600219162926134,
-        2264449301883208,
-        2364487008981279,
-        4451342900519831,
-        4330396085709854,
-        5174742359563810,
-        5300087491306166,
-        3843231903181984,
-        3985052259969568,
-        2208348571597872,
-        2855937701141053,
-        3920301735275552,
-        3802656272610357,
-        5325393035626797,
-        5540901342722631,
-        4341281410184893,
-        4472116851111850,
-        2446909579247063,
-        2592034912972481,
-        3464028703422650,
-        3235313910872624,
-        4942795201421609,
-        5017563872545590,
-        4775581656877634,
-        4773406254699410,
-        2859199328998980,
-        2899867702906427,
-        3013214037215659,
-        2684459524620589,
-        4929608444924184,
-        4805393160132310,
-        5086757270922801,
-        5581522202542264,
-        3278080913366866,
-        3508971106196015,
-        2930741133979075,
-        2496434578855482,
-        4645955519635869,
-        4346892382169127,
-        5378138320884277,
-        5601343207544991,
-        3711295340080030,
-        3844313430485029,
-        2372176743653298,
-        2412851560793525,
-        4029146809887131,
-        3891707185525031,
-        5086798340652441,
-        5252829966938820,
-        4229119816037588,
-        4332478471599404,
-        2153356885540160,
-        2562364069883292,
-        3606945618850722,
-        3383755899337412,
-        5262739663595305,
-        5537609116603811,
-        4842645961900101,
-        4796468619384112,
-        2678893380425524,
-        2849305870847402,
-        3012115063241381,
-        3033010749769674,
-        4962610436750646,
-        4939526331094102,
-        4933935220725531,
-        5223095772657314,
-        3325356691347550,
-        3248414500183832,
-        2413981273428011,
-        2783411811458391,
-        4573403185403438,
-        4587672679147677,
-        5203318387853097,
-        5265991490375605,
-        3501287009741357,
-        3783838276117674,
-        2688836092975052,
-        2575579147479328,
-        4166573550200850,
-        4007156846096173,
-        5018626203677718,
-        5644239329079615,
-        4108195414732979,
-        4272001172631601,
-        2376555732445266,
-        2698701229886892,
-        3548672981200672,
-        3414549070805070,
-        5118703237568173,
-        5568396113136693,
-        4440223093689047,
-        4683225230085160,
-        2419411589189584,
-        2951556022386360,
-        3127557073532442,
-        3081391140701129,
-        5124213949711773,
-        5118730486076868,
-        5224191528077093,
-        5318739460761006,
-        2875698178482975,
-        3081286182755110,
-        3045095309843386,
-        2991205550197799,
-        4709720615540891,
-        4682249066701383,
-        5209911565301672,
-        5519966730875826,
-        3424318376568634,
-        4444627716803631,
-        2443605139441621,
-        2926271415430977,
-        3313372122445082,
-        3303480946523826,
-        4953801726601011,
-        5190193372909259,
-        4904225590939453,
-        4855859426108834,
-        2727259008458046,
-        3037301153583541,
-        2860393463550920,
-        2875778976124751,
-        4757006460112041,
-        4979097745154743,
-        5312146685899591,
-        5432009692433307,
-        3228623560828835,
-        3589224717736885,
-        2256752183487307,
-        2373283370438814,
-        4438149297988631,
-        4346888223124382,
-        5176941919689633,
-        5303385220882360,
-        3857525151690015,
-        3970759011461663,
-        2208348034728881,
-        2858137261267899,
-        3908207375805473,
-        3814750766298037,
-        5325393706715051,
-        5547497472833738,
-        4353375903872827,
-        4461121734833962,
-        2453505709621080,
-        2587637671767871,
-        3449735186479292,
-        3250706939443760,
-        4940596849254568,
-        5025259782719928,
-        4784378018335424,
-        4766809050714770,
-        2871293151598276,
-        2888873391935033,
-        3001119409310253,
-        2699852821627052,
-        4921912400531736,
-        4815288093562328,
-        5092255231714863,
-        5577123753377338,
-        3291274381811537,
-        3497976526920110,
-        2924143527342022,
-        2505231074530873,
-        4631662405345821,
-        4357887095662503,
-        5380338015359155,
-        5602442048082849,
-        3726687965997982,
-        3827821292939301,
-        2371076695156275,
-        2416150632547891,
-        4015953073007132,
-        3904901056622759,
-        5086798877522584,
-        5257227073794118,
-        4242313821353299,
-        4321483489670316,
-        2158853638504258,
-        2559066071871131,
-        3594851125162915,
-        3399148927908547,
-        5259441799800488,
-        5546404538406052,
-        4854740589805763,
-        4788771903771697,
-        2689887825745844,
-        2840510448913832,
-        2997821412080295,
-        3046205023520585,
-        4956014172290486,
-        4950520641934168,
-        4939433047299866,
-        5218697457841188,
-        3336351002319070,
-        3235220897521432,
-        2402985888583981,
-        2793307952979285,
-        4563508117624494,
-        4601965793437853,
-        5206617459606952,
-        5267090330913847,
-        3519978170542637,
-        3771744050865194,
-        2686636398632014,
-        2581077108271518,
-        4151180924414098,
-        4021450094604077,
-        5018626606330005,
-        5648636570152641,
-        4121389285699890,
-        4257707655688241,
-        2379853462023123,
-        2697602255130282,
-        3529981686181665,
-        3432140988413902,
-        5117604397028780,
-        5577191400721079,
-        4446820297542612,
-        4673329625565992,
-        2431505277702353,
-        2944959757926070,
-        3113263422240411,
-        3095684926079944,
-        5118716928443805,
-        5129724797048006,
-        5234087266944932,
-        5312141988340784,
-        2891090536096671,
-        3066993202682660,
-        3036298814168380,
-        3001101289065382,
-        4700925059389595,
-        4695442535014856,
-        5214310014596902,
-        5517767170748212,
-        3440810379896761,
-        4435831489563440,
-        2452400293071190,
-        2921874174226366,
-        3299078605501723,
-        3316674951839281,
-        4949404485396275,
-        5200088172121549,
-        4913021952397243,
-        4850361599534115,
-        2742651365940670,
-        3026306708394419,
-        2848298567210186,
-        2886774360837965,
-        4749310415588649,
-        4993390725095992,
-        5317644781040324,
-        5429810266654364,
-        3246215075784611,
-        3577130626702260,
-        2249055199309389,
-        2380980220268701,
-        4424955561108504,
-        4362280849042335,
-        5178041833969951,
-        5305583572917434,
-        3871818400066847,
-        3956465763084703,
-        2209447009487538,
-        2860336955612473,
-        3895013504707746,
-        3827944637395893,
-        5324294866044458,
-        5552994091316941,
-        4365470397560634,
-        4449027241277099,
-        2461201351622873,
-        2583240430563132,
-        3436541046946111,
-        3266099968014767,
-        4938398362869800,
-        5031856181266490,
-        4793174245575613,
-        4761311358357906,
-        2882287462700868,
-        2878978592722487,
-        2989024647056047,
-        2714146472788139,
-        4914216356008344,
-        4825182892905690,
-        5098852704134573,
-        5571625658497852,
-        3305567227666385,
-        3486982081730989,
-        2917545920574024,
-        2515126947485111,
-        4617369425273374,
-        4368881809286952,
-        5383637087113009,
-        5602441511079458,
-        3742080726002589,
-        3811329155393444,
-        2369976646659381,
-        2419449704302257,
-        4002759202040349,
-        3919194305130663,
-        5086799280175000,
-        5261624314867273,
-        4255507692320080,
-        4310488507610157,
-        2165449903096131,
-        2555768073858842,
-        3581657119847461,
-        3413442579069507,
-        5256143936005671,
-        5555199960208293,
-        4867934729339201,
-        4779975542313779,
-        2701981648345140,
-        2831715027111335,
-        2984627272287400,
-        3058299785643848,
-        4950517285240374,
-        4960415575364186,
-        4944930739656601,
-        5213199497048357,
-        3348444824918237,
-        3222027294858903,
-        2393090015498798,
-        2803203960282451,
-        4554712561604527,
-        4616258907596830,
-        5209916397143078,
-        5267089659824185,
-        3537569685498540,
-        3759649825743913,
-        2683337192661328,
-        2585475423218205,
-        4135788164278419,
-        4034643831353006,
-        5019726520610068,
-        5653033811225667,
-        4135682668425649,
-        4243414272962481,
-        2384250569141845,
-        2696503414591401,
-        3512389768572706,
-        3448633394395085,
-        5115406044730411,
-        5584887176677817,
-        4454517013155026,
-        4664533398325929,
-        2442499454587217,
-        2938363359379252,
-        3097870393669276,
-        3109978577240903,
-        5112120395548189,
-        5139619596260423,
-        5243982871594914,
-        5304445138641586,
-        2906483027796895,
-        3053799868455587,
-        3028601964207678,
-        3010997162150821,
-        4691029857392924,
-        4708636003459529,
-        5218708597978661,
-        5516666988030646,
-        3457302517442488,
-        4428134908299953,
-        2462295092546135,
-        2916377421393980,
-        3284785088558493,
-        3329869091372592,
-        4946106621601587,
-        5208883459705935,
-        4921818313855033,
-        4844863772959268,
-        2758043723554366,
-        3015312397554098,
-        2837303182366157,
-        2898869257178827,
-        4741614505283114,
-        5007683570950584,
-        5323142876050114,
-        5426511329116701,
-        3263806590740515,
-        3566136047426355,
-        2242457592541391,
-        2389776447508636,
-        4411761958446232,
-        4378772986456863,
-        5180241394095774,
-        5306682279237948,
-        3885012136946974,
-        3943272026204575,
-        2209446338531635,
-        2862536649957047,
-        3881819633740964,
-        3840038996734773,
-        5324295537132713,
-        5558490844017743,
-        4377564757030840,
-        4438032259216940,
-        2468897127842394,
-        2577743677730746,
-        3423346907412929,
-        3282592508213678,
-        4936200010702759,
-        5038452579944123,
-        4801970472684475,
-        4754714154504339,
-        2894381285300164,
-        2867984281751093,
-        2976929884932913,
-        2728440123949226,
-        4906520311484952,
-        4835077826335835,
-        5104350530708907,
-        5566127563487294,
-        3319860207738832,
-        3475987502324140,
-        2912047825565002,
-        2525022954788277,
-        4601976799486622,
-        4379876388693800,
-        5386936158866991,
-        5602440974207139,
-        3757473351920669,
-        3794836883629988,
-        2368876463944758,
-        2423848287684399,
-        3989565465160350,
-        3932388176097319,
-        5087899328672919,
-        5266021556071372,
-        4268701697635790,
-        4299493525549998,
-        2173145679315779,
-        2552470075846553,
-        3569562626159654,
-        3428835607640642,
-        5253945583838759,
-        5563995382010406,
-        4880029491331519,
-        4771179315204660,
-        2714075471075508,
-        2821820227767717,
-        2970333621126442,
-        3071494059394758,
-        4943921020780214,
-        4969210863079771,
-        4950428566361880,
-        5208801048014502,
-        3360538781866333,
-        3208833826545302,
-        2382094764872496,
-        2813100101803344,
-        4544817493825584,
-        4630552021887006,
-        5213215468897061,
-        5267088988734523,
-        3556260846299819,
-        3746456223081385,
-        2682237009946194,
-        2590973384010396,
-        4121494915770644,
-        4048937214078637,
-        5020826569107860,
-        5656331540801862,
-        4148876539523504,
-        4229120890367794,
-        2389747322106198,
-        2695404439834919,
-        3493698473553827,
-        3466225446221645,
-        5114307204191019,
-        5592583086852155,
-        4462213728767311,
-        4655737305303467,
-        2454593143099986,
-        2931767094918962,
-        3083576876726045,
-        3123172850991941,
-        5106623508497949,
-        5149514529690441,
-        5253878610462753,
-        5296748154593459,
-        2922975031125023,
-        3040606400141986,
-        3019805468401600,
-        3020892901018532,
-        4682234301241756,
-        4720730094362954,
-        5223107047142691,
-        5514467427903033,
-        3473794520770487,
-        4420438192687538,
-        2472189757672279,
-        2911980180320570,
-        3271591083111838,
-        3341963719278127,
-        4942808757806899,
-        5216579235662672,
-        4929515029467319,
-        4839365946515494,
-        2772336569409085,
-        3004318086582704,
-        2826307797522127,
-        2910964153388745,
-        4733918460759723,
-        5021976550891961,
-        5329740482687551,
-        5423212391578910,
-        3281398105696290,
-        3555141468019506,
-        2235859985773521,
-        2398572808966299,
-        4397468710069401,
-        4394165746592543,
-        5182440954352669,
-        5307781119644990,
-        3899305385455005,
-        3928978777696543,
-        2211644824917812,
-        2863636698456117,
-        3868625896860965,
-        3852133356204724,
-        5323196696593192,
-        5562887951004113,
-        4389659250587702,
-        4425937631311277,
-        2477692281471963,
-        2573346436657208,
-        3409053256120900,
-        3297985536784813,
-        4934001658535847,
-        5045048978490684,
-        4810766699924537,
-        4748117084737428,
-        2907574619527236,
-        2856990104997428,
-        2965934634306482,
-        2743833286737961,
-        4898824266961560,
-        4844972625679196,
-        5109848491500842,
-        5560629468607937,
-        3334153187811407,
-        3464993057134891,
-        2906549864642508,
-        2534918827873715,
-        4587683685196447,
-        4390871102187176,
-        5390235364838574,
-        5602440571552293,
-        3771766600428572,
-        3778344746215205,
-        2368875927075639,
-        2427147359438893,
-        3976371594062495,
-        3945581912977446,
-        5087899731325463,
-        5269319151298766,
-        4281895568733772,
-        4287399031993135,
-        2179741943907524,
-        2549172077965464,
-        3556368486626472,
-        3444228636211648,
-        5250647719912871,
-        5572790803812647,
-        4892124119237180,
-        4762383087964470,
-        2726169293805876,
-        2813024805834148,
-        2957139481462187,
-        3084688333145796,
-        4937324622102327,
-        4979105662292061,
-        4955926258718487,
-        5203303221439528,
-        3371533092837851,
-        3195640358100630,
-        2372198891656369,
-        2822996108975309,
-        4534922426046642,
-        4643745624418206,
-        5216514406433188,
-        5267088317513661,
-        3574951872883370,
-        3734361997829033,
-        2680037315603411,
-        2595371833174811,
-        4106102155766036,
-        4062130950958637,
-        5021926483388051,
-        5659629270246984,
-        4162070410490414,
-        4214827507642163,
-        2394144429224919,
-        2694305599296166,
-        3475007044317093,
-        3483817363830603,
-        5113208363651754,
-        5600278862808636,
-        4469910444379724,
-        4645841566566700,
-        2466686831481554,
-        2925170830458800,
-        3069283225434015,
-        3137466502152899,
-        5100026975602333,
-        5159409328902730,
-        5263774349330464,
-        5290150816522037,
-        2938367522956319,
-        3027412931697314,
-        3012108484354498,
-        3030788639886242,
-        4672339233462813,
-        4733923562807498,
-        5227505496306722,
-        5512267733557563,
-        3490286524098614,
-        4411642099665076,
-        2482084422929494,
-        2906483427488184,
-        3257297431950878,
-        3355157858811310,
-        4939511028230067,
-        5225374657595857,
-        4938311390925108,
-        4833868119940775,
-        2787728927022780,
-        2992224263983535,
-        2815312278591441,
-        2923059049729734,
-        4726222416367404,
-        5036269530833209,
-        5335238577697341,
-        5419913588390175,
-        3298989754869793,
-        3543047511202482,
-        2229262244918994,
-        2407369170423962,
-        4383175595779354,
-        4409558372510494,
-        5184640380260892,
-        5308879960183104,
-        3913598633962908,
-        3914685394970912,
-        2212743665589428,
-        2865836392669618,
-        3855432025763110,
-        3864227849892531,
-        5323197367681447,
-        5567285192077139,
-        4401753744275636,
-        4413843137754414,
-        2485387923342554,
-        2567849683824821,
-        3395859116587590,
-        3313378431138092,
-        4931803172151079,
-        5050545865409469,
-        4819563061382326,
-        4741519880883732,
-        2919668442257603,
-        2845995794157106,
-        2953839872052403,
-        2758126937899047,
-        4891128222438169,
-        4853768047481436,
-        5115346452292904,
-        5554031996187331,
-        3347346522038349,
-        3453998477859115,
-        2901051769502541,
-        2544814835176881,
-        4572291059278624,
-        4401865815811624,
-        5393534436592428,
-        5602440034679718,
-        3787159360564251,
-        3761852608669477,
-        2368875390206519,
-        2430446431062187,
-        3962078345554720,
-        3959875295703077,
-        5088999779823382,
-        5272616880875088,
-        4293990062421705,
-        4276404049932975,
-        2187437720127044,
-        2545874079953303,
-        3544273992938793,
-        3458522153155007,
-        5247349856118182,
-        5580486713986983,
-        4905318258770489,
-        4753586860724279,
-        2738263250622900,
-        2803130006621731,
-        2943945341929005,
-        3097882606896705,
-        4930728223555639,
-        4987900949876573,
-        4961424085292822,
-        5197805260777897,
-        3383627049654745,
-        3181347243810454,
-        2363402530068018,
-        2832892116278474,
-        4525027358267699,
-        4658038872926110,
-        5220912989945890,
-        5267087646423871,
-        3592543522056873,
-        3722267906794281,
-        2678936998670548,
-        2599770148121498,
-        4090709395630357,
-        4076424199466540,
-        5023026397668115,
-        5661827488064202,
-        4175264281588269,
-        4199434613288628,
-        2399641182057943,
-        2692107113042980,
-        3456315615080358,
-        3500309769811657,
-        5111010011484586,
-        5606875127137469,
-        4476507782581961,
-        4635945961916461,
-        2478780519994193,
-        2918574566129711,
-        3056089220118431,
-        3151760287531713,
-        5093430442706717,
-        5169304262463818,
-        5273670088198174,
-        5281354320846263,
-        2953760014656542,
-        3013119951624865,
-        3004411634393923,
-        3040684512971681,
-        4662444165814942,
-        4746017519493194,
-        5231903945601824,
-        5510068173429820,
-        3506778661644341,
-        4403945518401589,
-        2493078599814357,
-        2900986808873525,
-        3244103426635423,
-        3368351864126892,
-        4936213164435379,
-        5233070433552465,
-        4947107752382770,
-        4828370293497128,
-        2803121284505274,
-        2981229953143214,
-        2804316893747410,
-        2935153946070722,
-        4718526371844012,
-        5049462999146680,
-        5341836184334778,
-        5415515139224863,
-        3316581269825696,
-        3532052931926706,
-        2223764149779027,
-        2416165531881624,
-        4369981993116954,
-        4424950998297246,
-        5187939452014491,
-        5309978666372417,
-        3927891882339739,
-        3900392146593952,
-        2214942152106548,
-        2868036087014320,
-        3842238154665383,
-        3876322209362481,
-        5323198038769831,
-        5571682298932436,
-        4413848372181297,
-        4401748644066479,
-        2495282588599897,
-        2562352930992435,
-        3382664977054407,
-        3328771459709226,
-        4928505308356391,
-        5057142129738173,
-        4828359288622387,
-        4734922676899093,
-        2931762264856769,
-        2835001483185713,
-        2942844621557044,
-        2773520100687909,
-        4883432043697049,
-        4862563469283675,
-        5121943790625958,
-        5548533901307972,
-        3361639502110922,
-        3443004032669994,
-        2895553674493518,
-        2553611196634543,
-        4557997945119521,
-        4411761017677223,
-        5396833508346282,
-        5601339986048166,
-        3801452474723482,
-        3745360471123749,
-        2368874719250615,
-        2433745502816681,
-        3948884474587937,
-        3973069166800804,
-        5089000182475925,
-        5275914610320080,
-        4307184067606341,
-        4264309556245040,
-        2196233007974339,
-        2542576081941014,
-        3531079987623210,
-        3473915047508284,
-        5245151369733542,
-        5588182624161447,
-        4917413020893878,
-        4744790499397433,
-        2750357073353266,
-        2793235073060386,
-        2930751068047021,
-        3111076880647742,
-        4924131959095480,
-        4996696371809884,
-        4968021423494933,
-        5192307434202922,
-        3395720872254038,
-        3168153775365781,
-        2353506656851762,
-        2842788257799494,
-        4515132290619828,
-        4671232475457309,
-        5224211927482017,
-        5265987463706304,
-        3611234548509479,
-        3709074170045225,
-        2677836815955412,
-        2604168597154969,
-        4075316635494806,
-        4089617936215467,
-        5024126311948306,
-        5665125217640139,
-        4188458152686250,
-        4185141230562868,
-        2405137800804438,
-        2691008272504226,
-        3437624320061479,
-        3517901821638343,
-        5109911170945321,
-        5613471525683901,
-        4484204498194373,
-        4627149734676398,
-        2490874208506959,
-        2910878790041645,
-        3041795568826400,
-        3164954427064894,
-        5086834044028829,
-        5178099550048330,
-        5283565827066013,
-        5273657471147064,
-        2970252017984669,
-        2999926617528992,
-        2997814161843524,
-        3049480740080543,
-        4652549098035998,
-        4758111476309961,
-        5236302394765855,
-        5507868613302206,
-        3523270664972339,
-        4395149291161398,
-        2502973264940498,
-        2895490056172211,
-        3230909421188767,
-        3381546003529001,
-        4932915300640819,
-        5240766209509072,
-        4955903979622831,
-        4821773089512233,
-        2818513641987896,
-        2969136130544045,
-        2794420886313554,
-        2947248842411583,
-        4710830461538477,
-        5062656467591223,
-        5348433791103287,
-        5411116824408352,
-        3334172784781470,
-        3519958975109681,
-        2218266054639186,
-        2423862247362839,
-        4355688744740251,
-        4440343624215197,
-        5190138877922714,
-        5311077506910274,
-        3941085619219993,
-        3886099032303776,
-        2218240015902387,
-        2869136269731245,
-        3829044283567528,
-        3888416568832559,
-        5323198575640358,
-        5574980028377556,
-        4425942865869102,
-        4389654150378543,
-        2504077742229334,
-        2557955689787825,
-        3369470837392584,
-        3344164488280232,
-        4926306956058407,
-        5061539505160124,
-        4838255027490224,
-        4728325607132181,
-        2944955599214911,
-        2824007306432047,
-        2931849236713012,
-        2787813751848995,
-        4874636487676953,
-        4871358756999258,
-        5127441751417892,
-        5540836917390790,
-        3375932482183367,
-        3430910075853098,
-        2891155090981325,
-        2563507203937708,
-        4542605319201697,
-        4421656219674022,
-        5401232091858985,
-        5601339583393191,
-        3816845234859161,
-        3727768821950117,
-        2369973694009014,
-        2437044574571303,
-        3934591226080162,
-        3986262903680931,
-        5090100230973973,
-        5278112828137424,
-        4320377938704321,
-        4252215062688177,
-        2203928649976129,
-        2539278218146581,
-        3518985493935530,
-        3489308076079417,
-        5241853505938854,
-        5594779022708007,
-        4929507648799539,
-        4734894760529466,
-        2763550407580337,
-        2784439651126817,
-        2917556928513838,
-        3124271154398779,
-        4917535560417592,
-        5005491659394394,
-        4973519115851412,
-        5186809607759019,
-        3407814829071058,
-        3153860661206549,
-        2344710295263538,
-        2851584753474882,
-        4505237222840885,
-        4684426078119580,
-        5228610376645919,
-        5264887415206337,
-        3628826197682981,
-        3695880567382697,
-        2677836144868051,
-        2609666557947287,
-        4058824363731350,
-        4102811673095593,
-        5025226226228497,
-        5667323435457227,
-        4201652023653032,
-        4169748470558261,
-        2411734065396308,
-        2688809920337697,
-        3418932890824743,
-        3535493739247299,
-        5108812330406057,
-        5618968278384829,
-        4491901213806657,
-        4617254130157359,
-        2504067408516300,
-        2903182879735979,
-        3028601563510944,
-        3179248212443707,
-        5081337022760989,
-        5186894837632841,
-        5293461565933723,
-        5264861109820089,
-        2986744021312668,
-        2985633637456416,
-        2990117177796420,
-        3059376478948253,
-        4642653896039327,
-        4770205567213383,
-        5240700843929886,
-        5504569407328959,
-        3539762802518192,
-        4386353198138934,
-        2513967441825487,
-        2889993303339953,
-        3217715281655583,
-        3393640631434535,
-        4929617436846259,
-        5247362473837902,
-        4964700341080492,
-        4815175751440809,
-        2835005511098166,
-        2957042307944875,
-        2784524879010642,
-        2958244227124795,
-        4703134417015085,
-        5075849935904693,
-        5353931886112948,
-        5406718375374240,
-        3350664788109469,
-        3508964529920561,
-        2213867471258193,
-        2432658608820501,
-        4341395630450075,
-        4455736384219675,
-        5193437949676441,
-        5311076835820482,
-        3954279490317848,
-        3871805783795744,
-        2220438368201394,
-        2870236318230315,
-        3815850412469800,
-        3900510928302509,
-        5323199246728741,
-        5578277757953619,
-        4436937847798187,
-        4377559656821680,
-        2512872761641043,
-        2552459071304239,
-        3356276697859400,
-        3359557516851366,
-        4924108469673895,
-        5067036392078779,
-        4847051389078957,
-        4721728403278741,
-        2957049421814204,
-        2813012995591726,
-        2920853986086580,
-        2803206914637729,
-        4866940443153561,
-        4880154178801495,
-        5134039223837730,
-        5534239310752582,
-        3390225462255939,
-        3419915496577193,
-        2886756373382604,
-        2572303565395369,
-        4527212827501474,
-        4432650798949668,
-        5404531297830695,
-        5599140023395879,
-        3831138483367063,
-        3711276684535461,
-        2371072534680757,
-        2439244134698020,
-        3921397354982306,
-        3999456774647585,
-        5091200145254420,
-        5280311046085712,
-        4332472432392125,
-        4241220214845745,
-        2212723937823295,
-        2534880708637716,
-        3505791488619946,
-        3503601592891574,
-        5238555642144166,
-        5601375421254438,
-        4941602410922800,
-        4726098533420474,
-        2775644230310702,
-        2774544851783200,
-        2905462166259629,
-        3136365916521911,
-        4910939161739833,
-        5014286946978776,
-        4980116454184595,
-        5180212269556395,
-        3418809274129102,
-        3140667192761877,
-        2335913799457457,
-        2861480760778046,
-        4495342155061941,
-        4697619680650907,
-        5231909448399774,
-        5263787232488641,
-        3646417846856483,
-        3683786476348073,
-        2676735827935185,
-        2614064872894102,
-        4043431737944470,
-        4116005544193320,
-        5027425786354193,
-        5668422141646539,
-        4213746383123237,
-        4155455087832501,
-        2418330195770321,
-        2687710945581215,
-        3400241461588136,
-        3551986145228352,
-        5107713489866792,
-        5624465165303484,
-        4498498552008893,
-        4606259013879343,
-        2517260608656713,
-        2896586615406761,
-        3014307912218784,
-        3192442351976887,
-        5074740489996446,
-        5194590747807175,
-        5303357304801434,
-        5257164259989818,
-        3002136513012890,
-        2971340791601695,
-        2983519705246019,
-        3069272352033692,
-        4632758828391455,
-        4782299523898948,
-        5245099293093916,
-        5501270335704639,
-        3556254939932845,
-        4377557105247670,
-        2524961618710347,
-        2884496684856367,
-        3204521276339999,
-        3406834636750116,
-        4926319707269427,
-        5253958738166731,
-        4972397190910505,
-        4808578413238313,
-        2850397868711858,
-        2946047997104554,
-        2774629005794512,
-        2970339123465783,
-        4694338860994989,
-        5087943892590387,
-        5360529492750385,
-        5401220548799008,
-        3368256437282971,
-        3496870439017008,
-        2208369241900751,
-        2441454970278164,
-        4327102381942299,
-        4470029498509850,
-        5195637375584664,
-        5309976652971713,
-        3968572738694806,
-        3856413023791136,
-        2223736232128176,
-        2872436012575144,
-        3801557029875240,
-        3912605287641514,
-        5323199917817124,
-        5581575353180881,
-        4449032341486120,
-        4365465163133744,
-        2522767426767183,
-        2546962318471852,
-        3343082558195144,
-        3374950545422499,
-        4921910117506983,
-        5071433901587257,
-        4855847616319018,
-        4714031822015126,
-        2970242756041273,
-        2802018684620332,
-        2910958247219123,
-        2817500565798815,
-        4858144887002393,
-        4887850088975827,
-        5139537184629664,
-        5527641838463174,
-        3404518442328382,
-        3407821539760297,
-        2882357789870538,
-        2582199572698662,
-        4511820201714722,
-        4442546000946338,
-        5408929881212325,
-        5598040109113126,
-        3845431731875094,
-        3694784546989605,
-        2372171375221299,
-        2442543206452514,
-        3907104106474530,
-        4012650511527711,
-        5092300193752468,
-        5282509263902798,
-        4344566926080056,
-        4229125721157810,
-        2222618737167292,
-        2531582710625427,
-        3493696860583466,
-        3518994621462706,
-        5235257778349605,
-        5607971954018725,
-        4953697038828461,
-        4716202794552507,
-        2788837698755372,
-        2764650052570654,
-        2892268026595373,
-        3149560190272947,
-        4904342763061945,
-        5021982857284309,
-        4985614146541074,
-        5174714308894891,
-        3430903096728393,
-        3126374212689428,
-        2328216949497008,
-        2870277390540089,
-        4485447087414069,
-        4710813283313178,
-        5236307897694749,
-        5261587538143169,
-        3665109007657889,
-        3670592739598889,
-        2677834534257871,
-        2618463322058644,
-        4028038977808918,
-        4129199281073445,
-        5028525700765585,
-        5669520847966793,
-        4226940254221219,
-        4140062193478966,
-        2424926326144462,
-        2685512593414685,
-        3382649543979176,
-        3569578062837307,
-        5105515137568680,
-        5629961918004282,
-        4506195267621177,
-        4596363409360304,
-        2530453808666054,
-        2888890839318824,
-        3001113772685600,
-        3206736003137971,
-        5068143957100958,
-        5203386035522756,
-        5313253043669272,
-        5247268387035066,
-        3018628516472089,
-        2958147323157022,
-        2978021744323522,
-        3078068579273626,
-        4622863760612383,
-        4793293969087937,
-        5250597254016795,
-        5496871752321470,
-        3572746943260842,
-        4368761012225206,
-        2537055172874183,
-        2878999932023981,
-        3191327136675743,
-        3418929264655522,
-        4921922331847219,
-        5260555002626504,
-        4981193552368166,
-        4801981209384617,
-        2865790226194351,
-        2933954174505257,
-        2765832509988430,
-        2982434019806770,
-        4685543304843949,
-        5101137361034928,
-        5367127099387823,
-        5396822233982752,
-        3385847952238873,
-        3484776482199984,
-        2205070035798860,
-        2449151685890323,
-        4311709756155419,
-        4485422124427672,
-        5198936447469464,
-        5309975981881663,
-        3981766475574932,
-        3842119775283104,
-        2228133607682606,
-        2873536195292069,
-        3788363158777512,
-        3924699647111463,
-        5323200588905636,
-        5583773570998095,
-        4461126835174053,
-        4353370669577008,
-        2532662092024395,
-        2541465565639466,
-        3329888418661831,
-        3390343439775777,
-        4919711631122470,
-        5075831277009079,
-        4864643977776808,
-        4706335106402709,
-        2983436090268213,
-        2789924996238891,
-        2901062374002866,
-        2831794216959900,
-        4850448842610073,
-        4895545865063631,
-        5146134522962718,
-        5519944854546117,
-        3417711910773178,
-        3396827094571176,
-        2879058718117320,
-        2590995934025251,
-        4496427575796898,
-        4452441202943008,
-        5412228952966308,
-        5595840548984870,
-        3860824491879700,
-        3677192897816101,
-        2374369861738161,
-        2445842278207136,
-        3892810723748898,
-        4025844382625437,
-        5093400108032916,
-        5283607970223180,
-        4357760931264692,
-        4217031227601074,
-        2231413890796729,
-        2527185200985490,
-        3481602366895786,
-        3533288138406063,
-        5233059426182821,
-        5613468840937380,
-        4965791800951850,
-        4706307190033339,
-        2802031032982441,
-        2754755119009309,
-        2880173264472236,
-        3162754463892911,
-        4897746364384185,
-        5029678633240913,
-        4992211484743057,
-        5168116970823339,
-        3442997053545284,
-        3113180744244756,
-        2320520099536559,
-        2880173397843253,
-        4474452508007349,
-        4724006885844505,
-        5240706481076379,
-        5259387978015296,
-        3682700656700318,
-        3657399136936489,
-        2677833863301451,
-        2621762259595411,
-        4011546706045462,
-        4142393017822371,
-        5030725126673680,
-        5670619688504648,
-        4240134125319072,
-        4124669433474358,
-        2432621968015178,
-        2683314241379228,
-        3363958248960167,
-        3586070468818359,
-        5104416297029543,
-        5635458805053752,
-        4513892117451316,
-        4586467670492464,
-        2543647008806465,
-        2881195063230886,
-        2987919633021343,
-        3219930276889007,
-        5061547558423070,
-        5211081945697089,
-        5323148782536982,
-        5238472025708218,
-        3035120519800087,
-        2943854477433374,
-        2971424137686592,
-        3087964318010392,
-        4611869047119007,
-        4804288548363582,
-        5256095214808602,
-        5493572814914878,
-        3588139569178919,
-        4359964919331510,
-        2549148861386946,
-        2872403667563819,
-        3178133131360286,
-        3432123269971103,
-        4918624468052658,
-        5267151401173060,
-        4989989913825828,
-        4795384005399848,
-        2882282095304748,
-        2921860351906088,
-        2755936502554572,
-        2993429404388910,
-        4677847394538285,
-        5113231317720621,
-        5373724840374060,
-        5391324407538719,
-        3403439601281303,
-        3472682525383087,
-        2200671452417992,
-        2457948047348113,
-        4297416507647643,
-        4499715238586775,
-        5202235385005463,
-        5308875799163838,
-        3994960346672787,
-        3827826526775200,
-        2232530983105835,
-        2874636378008995,
-        3775169153461927,
-        3935694494953764,
-        5323201259994147,
-        5585971788946251,
-        4472121951451810,
-        4340176664261296,
-        2542556757150406,
-        2535968947155880,
-        3316694144910917,
-        3405736468346910,
-        4917513278955686,
-        5080228652299828,
-        4873440205016741,
-        4698638525139093,
-        2996629424626353,
-        2778930819485226,
-        2891166635004336,
-        2847187379748762,
-        4841653286458905,
-        4903241775237963,
-        5152731995382429,
-        5511148358870212,
-        3432004890845621,
-        3384733137885223,
-        2875759512146501,
-        2600891941328417,
-        4479935438382241,
-        4461236893180830,
-        5416627536347939,
-        5592541611446565,
-        3875117606169874,
-        3659601248642597,
-        2376568213906222,
-        2448041838333982,
-        3879616852782113,
-        4037938607877787,
-        5095599668158995,
-        5284706676412489,
-        4369855424952624,
-        4204936868130865,
-        2241308690271669,
-        2523887202973201,
-        3469507873207977,
-        3547581655349291,
-        5229761562388260,
-        5618965862073762,
-        4978986074702887,
-        4696411451165370,
-        2815224367340582,
-        2744860319665693,
-        2868078636435755,
-        3174849091798316,
-        4891150099924152,
-        5037374409197516,
-        4998808822945168,
-        5160420120992938,
-        3453991498734527,
-        3098887764303379,
-        2312823115358509,
-        2888969893518769,
-        4463457928600757,
-        4736100976878999,
-        5245104930240410,
-        5257188283669822,
-        3700292305873820,
-        3644205534273960,
-        2678932569624007,
-        2626160708628882,
-        3996153945909782,
-        4155586754702496,
-        5032924552581776,
-        5670618883065925,
-        4252228618875934,
-        4109276539120821,
-        2440317744234693,
-        2681115754994970,
-        3345266819723558,
-        3603662386427315,
-        5103317322272679,
-        5639856180344502,
-        4520489321435825,
-        4575472554345519,
-        2556840208815805,
-        2873499287273893,
-        2975825005115934,
-        3233124416422188,
-        5053851513899677,
-        5218777855871422,
-        5333044655622421,
-        5229675664250169,
-        3050513011500309,
-        2929561497360925,
-        2965926176764221,
-        3096760679468054,
-        4601973979340063,
-        4815282993552570,
-        5260493663972632,
-        5489174231531708,
-        3604631706724644,
-        4350069314812469,
-        2560143038140733,
-        2866907049080233,
-        3164938991696029,
-        3444217897876636,
-        4915326604258226,
-        5272648153873984,
-        4998786275414561,
-        4787687155700647,
-        2897674318569512,
-        2909766663524647,
-        2747140006879688,
-        3005524300729898,
-        4669051838518188,
-        5124225762778538,
-        5380322447011498,
-        5384727069467038,
-        3421031116237077,
-        3460588568697134,
-        2197372246316228,
-        2465644897046928,
-        4283123393488539,
-        4514008487094677,
-        5205534322541590,
-        5307775616446011,
-        4008154083553041,
-        3812433900857248,
-        2236928358660136,
-        2875736560725921,
-        3761975282364198,
-        3947788854423713,
-        5323201796864930,
-        5588170006763336,
-        4484216445139743,
-        4328082304791087,
-        2553550934035393,
-        2529372682695719,
-        3304599516874435,
-        3421129496918043,
-        4915314792571301,
-        5083526515962673,
-        4882236566474402,
-        4690941809526677,
-        3009822758853293,
-        2766836997017129,
-        2881270761919278,
-        2861481030778648,
-        4832857596090009,
-        4910937685543493,
-        5159329467802139,
-        5503451374953154,
-        3446297870787121,
-        3372639181068327,
-        2872460440262465,
-        2609688302786078,
-        4464542812464417,
-        4471132095177500,
-        5421026119860769,
-        5590342185667235,
-        3889410854677905,
-        3643109111227812,
-        2379866077833003,
-        2451340910088604,
-        3865323604274337,
-        4051132344626713,
-        5096699582439443,
-        5285805382732742,
-        4381950052858284,
-        4191742997032881,
-        2251203489746481,
-        2519489827682064,
-        3457413245302567,
-        3562974549702695,
-        5226463564375972,
-        5624462748992288,
-        4991080702608548,
-        4686515712428601,
-        2828417701567523,
-        2734965520453276,
-        2857083385809449,
-        3188043365549352,
-        4883454189749559,
-        5043970807875271,
-        5005406027060495,
-        5153822917139113,
-        3466085455551418,
-        3084594650013075,
-        2306225777025835,
-        2897766523411885,
-        4453562860952884,
-        4748195067782421,
-        5249503379404313,
-        5254988723542076,
-        3717883955047449,
-        3631011931611560,
-        2680031275946435,
-        2630559023575824,
-        3979661674277525,
-        4168780491582494,
-        5035123978489999,
-        5670618211975874,
-        4265422489973787,
-        4093883778985012,
-        2448013386236352,
-        2678917402828441,
-        3327674901983525,
-        3620154792277294,
-        5102218481733670,
-        5643153909789619,
-        4528186171265837,
-        4564477572413998,
-        2571132920583864,
-        2865803645403684,
-        2962630999669405,
-        3247418067452200,
-        5047254981135261,
-        5225374120200250,
-        5342940394621204,
-        5219779791295415,
-        3067005014828436,
-        2915268651506204,
-        2960428215972922,
-        3105556906707988,
-        4590979399933342,
-        4826277438610486,
-        5265991624764439,
-        5483676136651962,
-        3620024332511649,
-        4341273221790004,
-        2572236726653368,
-        2860310784620071,
-        3152844363790491,
-        3456312391433242,
-        4910929228836017,
-        5278144906574907,
-        5007582636872351,
-        4779990440088230,
-        2914166321897636,
-        2897672841056550,
-        2739443022701380,
-        3016519685442983,
-        4660256282367147,
-        5136319853681959,
-        5388019565276712,
-        5379229242892061,
-        3437523253782803,
-        3448494611880237,
-        2195172551973440,
-        2473341612659215,
-        4267730633352986,
-        4528301601253651,
-        5208833394295445,
-        5305576056318136,
-        4021347954519824,
-        3798140652480287,
-        2241325734214309,
-        2875737231815199,
-        3747681899638565,
-        3959883213762590,
-        5323202467822369,
-        5589268713083587,
-        4495211561417629,
-        4314888299606446,
-        2563445599292476,
-        2523876064081061,
-        3291405377341376,
-        3436522391140249,
-        4913116440404645,
-        5086824379756590,
-        4892132439559968,
-        4683245228263188,
-        3023016093080361,
-        2755842820263463,
-        2872474400330796,
-        2875774681939734,
-        4824062040069912,
-        4917533949872320,
-        5165926806004121,
-        5494654879408319,
-        3459491339231788,
-        3360545224251430,
-        2870260745919421,
-        2618484664243868,
-        4448050674918688,
-        4481027162825369,
-        5425424837460256,
-        5587043113911457,
-        3903704103185807,
-        3625517596272035,
-        2383163941759784,
-        2453540470215450,
-        3851030221548704,
-        4064326215724566,
-        5097799496720018,
-        5285804577425218,
-        4394044546546216,
-        4179648503476015,
-        2262197666500397,
-        2515092318042127,
-        3445318751483814,
-        3577268066645924,
-        5223165700581539,
-        5629959770128542,
-        5003175464731809,
-        4675520596150583,
-        2842710681640096,
-        2723971075264155,
-        2844988623555239,
-        3200138127672612,
-        4875758279444022,
-        5050567072204098,
-        5010903853634702,
-        5146126067439911,
-        3478179412368436,
-        3070301669940627,
-        2299628304475688,
-        2907662530584105,
-        4442568281546163,
-        4760289292903699,
-        5255001474544920,
-        5251689651917625,
-        3735475604220951,
-        3617818329080103,
-        2682229494027710,
-        2633857961112719,
-        3963169402514069,
-        4180874716703771,
-        5037323404398223,
-        5670617406668094,
-        4277516849443993,
-        4078491018980403,
-        2455709028107067,
-        2676719050661911,
-        3308983472746916,
-        3636647198258474,
-        5101119641194533,
-        5647551285080111,
-        4535883021095721,
-        4554581967894957,
-        2585425632220979,
-        2858107869446690,
-        2950536371504284,
-        3260612206985508,
-        5040658448239644,
-        5231970518877877,
-        5352836133488914,
-        5209884052558517,
-        3083497018156434,
-        2900975805651356,
-        2954930120832823,
-        3114353133947922,
-        4579984820657694,
-        4837271883799345,
-        5271489585687318,
-        5479277553269048,
-        3636516470057374,
-        4331377751488690,
-        2584330415034931,
-        2853714654377638,
-        3140749869971738,
-        3469506530966551,
-        4907631365041711,
-        5283641793624503,
-        5017478509957789,
-        4772293724606757,
-        2930658191007905,
-        2885579152675109,
-        2730646392677696,
-        3027515070156195,
-        4651460726215978,
-        5147314298870819,
-        5394617171914150,
-        5372631904820379,
-        3455114768738705,
-        3436400655063340,
-        2191873346002875,
-        2481038462489101,
-        4252337873217305,
-        4542594715543825,
-        5212132331831572,
-        5303376361972533,
-        4034541691400078,
-        3782748026562334,
-        2246822621396130,
-        2876837414532125,
-        3734488028540835,
-        3970878061604891,
-        5323203138911008,
-        5590367419272767,
-        4507306055105434,
-        4301694294290732,
-        2574439641828662,
-        2517279799620899,
-        3279310615087164,
-        3451915419711382,
-        4909818442392484,
-        5090122243419306,
-        4900928666799901,
-        4674449135240723,
-        3036209427307301,
-        2743749131882022,
-        2862578661332393,
-        2890068333100820,
-        4815266483918872,
-        4925229860046778,
-        5172524278554904,
-        5485858383863484,
-        3473784319304360,
-        3349550779193381,
-        2868061051576504,
-        2628380671415961,
-        4431558537504159,
-        4489822853194263,
-        5429823420842015,
-        5582644664876832,
-        3917997485780366,
-        3607925947098402,
-        2386461805555365,
-        2456839676056728,
-        3836736838823198,
-        4076420440976788,
-        5099999056846226,
-        5285803906204221,
-        4406139040234149,
-        4167554144005806,
-        2272092465975209,
-        2510694808402063,
-        3433224123578404,
-        3591561583458208,
-        5219867836786978,
-        5634357145419164,
-        5015270226855198,
-        4665624857413685,
-        2855904015867037,
-        2714076275920538,
-        2833993373060004,
-        3212232889664673,
-        4869161880766261,
-        5057163336532924,
-        5018600569246733,
-        5138429217740581,
-        3489173857557551,
-        3056008689868178,
-        2294130343553317,
-        2916459026259494,
-        4431573568052785,
-        4772383383938194,
-        5259399923708951,
-        5248390580162230,
-        3753067253263381,
-        3604624726417702,
-        2684427711977785,
-        2638256410277262,
-        3947776642378516,
-        4194068453583768,
-        5039522830306574,
-        5669517223950266,
-        4289611343131926,
-        4063098124626866,
-        2464504181736502,
-        2674520698495254,
-        3291391555137954,
-        3654239115867302,
-        5100020800655524,
-        5650849148742828,
-        4542480359297958,
-        4543586851617067,
-        2598618832361390,
-        2849312581730977,
-        2938441609381146,
-        3273806480736417,
-        5032962537934108,
-        5238566783206705,
-        5362731872356625,
-        5198888667845043,
-        3099989021484432,
-        2886682959927707,
-        2950531671538355,
-        3123149361056913,
-        4568990107033245,
-        4847166951447213,
-        5276987546479125,
-        5472680080979381,
-        3651909095975323,
-        4322581658466352,
-        2597523615175341,
-        2847118524266276,
-        3128655241935256,
-        3481601024654357,
-        4903233989619502,
-        5288039034697650,
-        5026274871415451,
-        4764597009125411,
-        2946050548490397,
-        2873485330075940,
-        2722949408499643,
-        3038510454738336,
-        4642665170195880,
-        5159408255556512,
-        5401214778682660,
-        5364935055121050,
-        3472706417912207,
-        3424306698246315,
-        2189673651660086,
-        2489834823946892,
-        4236945247430552,
-        4555788452292752,
-        5215431403585428,
-        5301176667758001,
-        4047735562497933,
-        3767355266426525,
-        2252319374360223,
-        2876838085621275,
-        3721294157442977,
-        3981872909447064,
-        5323203675781919,
-        5591466125593018,
-        4518301171383320,
-        4288500423323947,
-        2585433818713521,
-        2511783181137314,
-        3267215987181752,
-        3466208936654740,
-        4907620090225826,
-        5093420241299878,
-        4909725028388635,
-        4665653042349458,
-        3049402761534369,
-        2732754821041573,
-        2854881811371686,
-        2904361984261906,
-        4805371416270999,
-        4931826258724405,
-        5179121750974615,
-        5475962510908729,
-        3486977787749028,
-        3337456822376356,
-        2865861491451316,
-        2637177032873751,
-        4415066399958430,
-        4498618543432085,
-        5434222004223773,
-        5579345727470109,
-        3931191222660620,
-        3590334432142625,
-        2389759669481889,
-        2459039236183575,
-        3822443456097565,
-        4088514800315794,
-        5101098971126929,
-        5285803100896697,
-        4418233533921953,
-        4154360272907948,
-        2283086642860197,
-        2506297432979726,
-        3421129495672866,
-        3605854966183709,
-        5216569972992545,
-        5637655143299737,
-        5027364854760732,
-        4654629741135795,
-        2869097350225178,
-        2704181476707993,
-        2822998122433698,
-        3225427029197982,
-        4861465970591795,
-        5063759735210422,
-        5025197907579916,
-        5129632856282531,
-        3501267814243498,
-        3041715709926802,
-        2287532871003170,
-        2925255521935011,
-        4419479477018287,
-        4784477474841616,
-        5263798372872854,
-        5243991996778930,
-        3770658902437011,
-        3591431123755172,
-        2686625930058932,
-        2641555347683085,
-        3931284370615059,
-        4206162678835990,
-        5041722256214926,
-        5668417041101366,
-        4302805214229780,
-        4047705364622128,
-        2472199823738161,
-        2671222834832021,
-        3272700125901216,
-        3670731521848482,
-        5097822448488867,
-        5653047500908712,
-        4550177075041315,
-        4531492223842473,
-        2612911543998506,
-        2841616805642912,
-        2926346981344664,
-        3287000620269725,
-        5025266493541787,
-        5245163181753260,
-        5373727122852112,
-        5188992929108144,
-        3115381513184654,
-        2872389979855258,
-        2946133088157359,
-        3131945722514575,
-        4557995527757596,
-        4858161396505128,
-        5282485373053204,
-        5467181986099761,
-        3668401233521176,
-        4312686053947181,
-        2609617303556904,
-        2840522259806114,
-        3116560614029846,
-        3493695652559762,
-        4899936125825068,
-        5292436409988397,
-        5035071232873113,
-        4755800781885089,
-        2962542417600794,
-        2861391507607842,
-        2716351936080310,
-        3050605216861597,
-        4632770102417063,
-        5169303188986652,
-        5408911896947874,
-        5358337851267224,
-        3489198421109134,
-        3411113229932713,
-        2188573468945073,
-        2497531673776779,
-        4221552487294870,
-        4570081566582926,
-        5219829852880531,
-        5298977107630253,
-        4060929433595915,
-        3751962640508572,
-        2257816261410972,
-        2877938268338330,
-        3707000640499743,
-        3993967268917142,
-        5324303858498334,
-        5591465320285365,
-        4529296153312406,
-        4275306418008232,
-        2597527507095083,
-        2505186916677152,
-        3255121225058612,
-        3481601831008018,
-        4904322092344865,
-        5095618593465763,
-        4919620901474201,
-        4656856949458065,
-        3062596229979037,
-        2720661132660131,
-        2846085449783331,
-        2918655635422992,
-        4796575860119830,
-        4937323145643183,
-        5186818735022101,
-        5467166015232821,
-        3501270901908128,
-        3324263488149410,
-        2864761308736175,
-        2645973528549141,
-        4398574262543772,
-        4507414233800978,
-        5438620587605532,
-        5573847900894619,
-        3945484471168523,
-        3573842294727968,
-        2394157045036062,
-        2461238796310421,
-        3808150207589787,
-        4101708537195792,
-        5102198885407760,
-        5284702918178996,
-        4430328161696542,
-        4141166401941034,
-        2294080819613985,
-        2501899923470861,
-        3409035001854111,
-        3620148483127066,
-        5213271974980512,
-        5642052652939159,
-        5039459616884122,
-        4643634624988848,
-        2883390196079895,
-        2693187165736600,
-        2813102383435039,
-        3237521791321243,
-        4853770060286257,
-        5069256487911473,
-        5031795245781899,
-        5121936140801057,
-        3512262259432613,
-        3027422729854353,
-        2283134421839775,
-        2934052151697056,
-        4408484897611565,
-        4795472054248334,
-        5269296467882389,
-        5239593413526958,
-        3788250551610513,
-        3577138143813795,
-        2688824148008879,
-        2645953662630028,
-        3914792098851602,
-        4219356415585043,
-        5043921682123405,
-        5667316724165809,
-        4314899707786642,
-        4031213092858670,
-        2480994977236524,
-        2669024348447764,
-        3255108073943582,
-        3687223927829534,
-        5096723473732130,
-        5656345364571300,
-        4557873924871200,
-        4520497241782311,
-        2627204389853221,
-        2833921163772702,
-        2914252353308182,
-        3300194759803034,
-        5018669960646297,
-        5250660068671912,
-        5383622861719823,
-        5177997544525613,
-        3131873516512781,
-        2858097134000537,
-        2941734504645291,
-        3140741949754638,
-        4547000948350874,
-        4868056330066212,
-        5287983333976211,
-        5460584513679150,
-        3683793859308053,
-        4302790583514794,
-        2622810503566116,
-        2833926129563681,
-        3104465985993364,
-        3505790146116496,
-        4895538750534057,
-        5296833651192488,
-        5043867594461847,
-        4748104066403742,
-        2979034286711063,
-        2848198307598625,
-        2708654817684528,
-        3061600601574810,
-        4622875034769188,
-        5180297634175641,
-        5415509503585312,
-        5350641001567894,
-        3506790070282764,
-        3399019273115815,
-        2187473286230060,
-        2505228389257995,
-        4206159861376917,
-        4583275169114124,
-        5223128790416658,
-        5295678035874729,
-        4074123170344970,
-        3737669526349338,
-        2264412660220569,
-        2877938939558552,
-        3693806769401885,
-        4004962116628243,
-        5324304529587101,
-        5591464649195439,
-        4541390781217940,
-        4262112546910246,
-        2608521683848870,
-        2499690298062366,
-        3243026462804400,
-        3496994859579152,
-        4902123605960479,
-        5097816945500703,
-        4928417128714135,
-        4648060856564368,
-        3075789564206106,
-        2708567444278689,
-        2838388599953951,
-        2932949286452878,
-        4786680792340884,
-        4943919410103082,
-        5193416073355156,
-        5457270008060337,
-        3514464370352924,
-        3312169531332513,
-        2863661126021034,
-        2654769890006804,
-        4382082124998170,
-        4516209924038800,
-        5443019170987419,
-        5569449451860377,
-        3959777719676426,
-        3556250779772062,
-        2398554286241435,
-        2463438356437268,
-        3793856824864153,
-        4113802762448142,
-        5104398311316368,
-        5283602601243567,
-        4442422655384475,
-        4129072042470823,
-        2305075130716573,
-        2496403036420748,
-        3398039885576477,
-        3634441865852567,
-        5209974111317150,
-        5645350650819604,
-        5052653890635160,
-        4632639374624300,
-        2896583664524692,
-        2683292366392983,
-        2802107132808732,
-        3249616553444504,
-        4846074149980590,
-        5075852886589099,
-        5038392449766155,
-        5113139779474206,
-        3524356216249633,
-        3013129883999632,
-        2277636460917660,
-        2941749135744797,
-        4397490318335914,
-        4807566145151884,
-        5274794428805396,
-        5235194830143786,
-        3805842200784015,
-        3563944541151393,
-        2692121877717674,
-        2649252600166923,
-        3898299827219344,
-        4231450640837265,
-        5046121108031885,
-        5665117029951148,
-        4326994201474449,
-        4015820332722859,
-        2490889642493735,
-        2665726484653331,
-        3237516156334619,
-        3703716333679643,
-        5095624633193248,
-        5658543716605985,
-        4565570774701213,
-        4509502125635493,
-        2641497101490337,
-        2825125876187933,
-        2903257236899476,
-        3313388899205144,
-        5010973916122904,
-        5256156955721635,
-        5394618112346382,
-        5167002294160938,
-        3148365519709707,
-        2843804288145816,
-        2937335921264295,
-        3149538176863501,
-        4536006234726297,
-        4877951397714080,
-        5294580806395794,
-        5453987041389610,
-        3699186485226003,
-        4292894978864679,
-        2634904192078751,
-        2827329999321247,
-        3093470869587090,
-        3517884774022031,
-        4891141375111975,
-        5301231026483235,
-        5053763467547286,
-        4739307839163548,
-        2994426644193556,
-        2836104619217183,
-        2702057210916523,
-        3072595986156952,
-        4614079612835746,
-        5191292079233430,
-        5423206621850526,
-        5342944151868692,
-        3523282207828491,
-        3386925450516517,
-        2186372969297319,
-        2511825727460106,
-        4190767101372435,
-        4597568283404299,
-        5227527373798417,
-        5291279318404773,
-        4087317041442825,
-        3722276766213656,
-        2271008924812310,
-        2877939610647702,
-        3680612764086426,
-        4015956964470417,
-        5324305066458139,
-        5590364332128938,
-        4552385897495826,
-        4247819164315555,
-        2619515726516001,
-        2493094167819932,
-        3230931700550315,
-        3511288242173710,
-        4898825742166173,
-        5100015431884315,
-        4938313001799574,
-        4639264763673103,
-        3090082410060823,
-        2696473755897248,
-        2830691749993372,
-        2947242937613965,
-        4776785590475283,
-        4949416297021861,
-        5201113057402643,
-        5446274623477804,
-        3527657973015321,
-        3300075574646559,
-        2862560943305893,
-        2662466873923474,
-        4365589987583512,
-        4525005480189966,
-        5448517265996953,
-        5563951491198358,
-        3972971456425609,
-        3538659130598556,
-        2402951661795607,
-        2465637916564114,
-        3779563442138647,
-        4125897121918092,
-        5105498359814927,
-        5282502418525865,
-        4454517283290137,
-        4115878171503909,
-        2317168819229210,
-        2492005526780684,
-        3385945257671066,
-        3648735382795924,
-        5206676247522716,
-        5647549137072146,
-        5064748652758550,
-        4620544746718633,
-        2910876510379410,
-        2672298055421589,
-        2792211259592473,
-        3261711181218837,
-        4837278728178347,
-        5081349639290022,
-        5046089299726986,
-        5104343552364956,
-        3535350661438749,
-        2998836903927055,
-        2273238011623449,
-        2950545631420186,
-        4385396093083687,
-        4818560858776331,
-        5279192877969427,
-        5230796246891942,
-        3822334338198797,
-        3550750938488863,
-        2695419607295397,
-        2652551537703947,
-        3881807555455887,
-        4243544866089615,
-        5049419911350412,
-        5662917335605544,
-        4339088560944655,
-        3999328060959400,
-        2499684795991970,
-        2662428620858898,
-        3219924238594713,
-        3720208605443095,
-        5093426281026718,
-        5659642557143965,
-        4573267624531099,
-        4497407631947554,
-        2655789813258396,
-        2816330588472219,
-        2892261986404242,
-        3326583038738453,
-        5003277871730710,
-        5261653708422687,
-        5404513851214093,
-        5154907532168614,
-        3163758011409930,
-        2828411930663190,
-        2934036849511202,
-        3157235026693387,
-        4523912143822871,
-        4886746819647388,
-        5300078767187729,
-        5447389569100198,
-        3714579111144081,
-        4281899996935460,
-        2648097257870363,
-        2820733869209885,
-        3082475753178384,
-        3529979267709709,
-        4886743999689764,
-        5304528756059422,
-        5062559829004820,
-        4730511746272153,
-        3010918513303953,
-        2822911284990109,
-        2695459738366374,
-        3082491859242389,
-        4604184545187999,
-        5201187012663571,
-        5430903740246812,
-        5334147924759442,
-        3539774345374217,
-        3373731982071842,
-        2185272786582178,
-        2519522577290121,
-        4175374475454482,
-        4610762020284297,
-        5230826311334800,
-        5287980246649377,
-        4099411400913032,
-        3706884140295703,
-        2277605323621651,
-        2877940281736853,
-        3666319381360792,
-        4026951678094990,
-        5324305737547033,
-        5589264149411237,
-        4564480391314832,
-        4234625293217696,
-        2631609414897565,
-        2486497903490843,
-        3219936450054950,
-        3526681270744716,
-        4895527744154267,
-        5101114272422424,
-        4947109363257236,
-        4630468670650765,
-        3103275744287892,
-        2684380067515806,
-        2822994765815193,
-        2961536454557324,
-        4766890522696338,
-        4954913184071712,
-        5207710529822354,
-        5436378750523048,
-        3540851441460118,
-        3287981752047389,
-        2861460760590753,
-        2671263235381136,
-        4347998472627862,
-        4532701658931084,
-        5452915849509911,
-        5558453530536468,
-        3987264839151240,
-        3521067615642778,
-        2408448548977428,
-        2467837476691089,
-        3765270059413012,
-        4137991347039371,
-        5107697785723662,
-        5280302589962789,
-        4466611776977942,
-        4102684300406050,
-        2328163130200854,
-        2487608151358347,
-        3374950141262359,
-        3663028765390354,
-        5202278872100634,
-        5650847134952464,
-        5076843415012884,
-        4609549630571685,
-        2924069844606351,
-        2661303744450196,
-        2783415032352918,
-        3273805943342099,
-        4829582817872808,
-        5085747014711969,
-        5053786015339017,
-        5094447813496985,
-        3546345240714521,
-        2983444412226830,
-        2268839562329238,
-        2959342127095704,
-        4373302002049059,
-        4829555438051977,
-        5284690972978961,
-        5225298152012194,
-        3839926121590028,
-        3536457824198685,
-        2698717337004064,
-        2655850475109770,
-        3865315149474702,
-        4255639091341837,
-        5051619337259019,
-        5659618129632291,
-        4352282566260365,
-        3983935300954661,
-        2509579327031453,
-        2659130757195536,
-        3202332186768022,
-        3736701011424149,
-        5092327440487836,
-        5661840909178649,
-        4580964474361113,
-        4485313004172959,
-        2671182036523289,
-        2808634946601881,
-        2881266869995536,
-        3339777178271763,
-        4994482449797269,
-        5267150595472411,
-        5415509235927308,
-        5143912281672866,
-        3180250014737929,
-        2814119084808469,
-        2930737777627038,
-        3166031253933450,
-        4511818052788373,
-        4896641753077528,
-        5306676239607440,
-        5439692450965282,
-        3731071248689807,
-        4272004526503072,
-        2661290457879703,
-        2813038227339547,
-        3071480502551950,
-        3542073895615243,
-        4881247112639905,
-        5307826619722394,
-        5072455702221330,
-        4721715519163030,
-        3026310870786447,
-        2810817596608667,
-        2689961643357345,
-        3093487109737875,
-        4594289477409052,
-        5211082080442512,
-        5438600858512026,
-        5325351697650192,
-        3557365994547720,
-        3361638025385887,
-        2185271981277085,
-        2527219292771208,
-        4159981715318928,
-        4623955622815624,
-        5235224760498831,
-        5283581663266205,
-        4112605272010887,
-        3691491514377621,
-        2284201588082320,
-        2876841441198227,
-        3653125510131989,
-        4037946525937165,
-        5324306408635927,
-        5588163832475808,
-        4575475507592591,
-        4220331910623005,
-        2643703103279129,
-        2479901773248281,
-        3207841687800866,
-        3540974653470347,
-        4893329391987737,
-        5102213247047060,
-        4957005236473746,
-        4620573066131724,
-        3116469212732561,
-        2672286379265435,
-        2815297915854742,
-        2975830105718410,
-        4756995455048464,
-        4960409936772635,
-        5215407379783184,
-        5425383365940643,
-        3555144555619219,
-        3275887795230490,
-        2861459955285532,
-        2680059596838927,
-        4331506335082132,
-        4541497349168907,
-        5457314567109526,
-        5552955704092433,
-        4001558087659271,
-        3502376454841368,
-        2413945301941393,
-        2468937525190160,
-        3750976676687378,
-        4150085572291593,
-        5108797700004621,
-        5278102895617312,
-        4478706404883604,
-        4089490429308062,
-        2340256818713363,
-        2482111130221578,
-        3363955024984724,
-        3677322282333711,
-        5198980874088600,
-        5653045621335950,
-        5090037688763923,
-        4597455002794657,
-        2938362824678925,
-        2651408945237650,
-        2773519293354387,
-        3285900705465361,
-        4820787396070564,
-        5091243767413020,
-        5060383353541129,
-        5085651586387734,
-        3558439197531542,
-        2969151432154381,
-        2265540624794003,
-        2967039111012374,
-        4361207911145632,
-        4840550017458696,
-        5290188933770896,
-        5219800057001630,
-        3856418259135754,
-        3523264355753882,
-        2702014932363804,
-        2658049901018889,
-        3848822877711244,
-        4267733316463115,
-        5053818763167626,
-        5657418569504543,
-        4364377059948172,
-        3967443029191201,
-        2519473992157465,
-        2655832893401103,
-        3184740269159188,
-        3752093905777554,
-        5090129088321306,
-        5661840372306326,
-        4588661324322071,
-        4473218510485020,
-        2685474748160277,
-        2799839659017112,
-        2870271619369230,
-        3352971317804945,
-        4986786405405075,
-        5271547970763287,
-        5425404974795019,
-        5131817519680415,
-        3196742152283783,
-        2799826239084819,
-        2928538217501722,
-        3173727969414537,
-        4499723827667219,
-        4905437175010965,
-        5312174200530319,
-        5431995467048094,
-        3746464008694541,
-        4262109056201757,
-        2674483657888916,
-        2806441962879385,
-        3060485386143372,
-        3553068877544202,
-        4876849737348894,
-        5311124349298582,
-        5082351575306769,
-        4711819780295060,
-        3042802874114445,
-        2798723908227224,
-        2683364036589468,
-        3104482494451089,
-        4583294898002329,
-        5220977013872526,
-        5446297976777240,
-        5316555336323214,
-        3573857997744775,
-        3348444691158941,
-        2186370821817497,
-        2534916142601223,
-        4143489443555470,
-        4637149225477895,
-        5239623209662989,
-        5279183080014233,
-        4124699497263366,
-        3676098888590739,
-        2291897498519438,
-        2876842112287250,
-        3639931504816530,
-        4048941373648395,
-        5324306945507093,
-        5587063649758107,
-        4587570135498253,
-        4207138039525018,
-        2654697280163989,
-        2473305643005847,
-        3196846437305501,
-        3555268170413706,
-        4888931882347927,
-        5103312087585169,
-        4966900975341457,
-        4610677595830283,
-        3129662546959502,
-        2660192690883993,
-        2808700577522067,
-        2989024245251721,
-        4747100387269518,
-        4965906823822487,
-        5223104363830671,
-        5413288469730335,
-        3568338024064016,
-        3262694461003416,
-        2861459284198040,
-        2687756580886541,
-        4313914686039826,
-        4549193527910025,
-        5462812662119188,
-        5546358231671823,
-        4014751824539398,
-        3484784940016662,
-        2419442188992143,
-        2471137219534606,
-        3736683293961872,
-        4162179931761672,
-        5110997260131212,
-        5275903201271963,
-        4490801032789266,
-        4076296558341147,
-        2352350507094928,
-        2476614243171465,
-        3352959908447378,
-        3690516153431565,
-        5194583498797590,
-        5654144595960460,
-        5102132450887313,
-        4585360375020062,
-        2952655670533643,
-        2640414634266257,
-        2764722931766033,
-        3296895821743119,
-        4811991974137248,
-        5095641142834968,
-        5068080069284232,
-        5075755713433107,
-        3569433642720659,
-        2954858452213004,
-        2262241552909968,
-        2974736229277716,
-        4349113685893404,
-        4850445085106567,
-        5295686894562831,
-        5214302096339738,
-        3874010042527113,
-        3508971241594776,
-        2706412173700248,
-        2661348838555784,
-        3832330605947915,
-        4278728030087562,
-        5056018189076233,
-        5653019852034586,
-        4376471553636107,
-        3950950891645342,
-        2529368657414677,
-        2652535029606670,
-        3168247728829201,
-        3768586311758608,
-        5089030113696024,
-        5662939212844179,
-        4596358174151957,
-        4461124016928153,
-        2699767459797394,
-        2791044505518998,
-        2860376014588300,
-        3365065945579407,
-        4977990849254033,
-        5275945346054036,
-        5436400225421578,
-        5119722757687963,
-        3212134643984006,
-        2785533393230098,
-        2925239145748759,
-        3181424819244552,
-        4487629736632593,
-        4914232731030929,
-        5318771672950030,
-        5424298617217690,
-        3761856634612491,
-        4251113939923865,
-        2687676857898257,
-        2798746321140118,
-        3049490269865739,
-        3565163371231881,
-        4871352850299035,
-        5313322701333651,
-        5092247448392207,
-        4701924175776017,
-        3059294743224843,
-        2785530574131350,
-        2677865941580440,
-        3114378367405455,
-        4573399830354454,
-        5229772435805964,
-        5453995229260310,
-        5307759109083020,
-        3590350135290502,
-        3336350734341914,
-        2186370016512277,
-        2541513480803335,
-        4128096817768588,
-        4649243316381318,
-        5242922281417228,
-        5273684985134613,
-        4137893368361222,
-        3660706262672657,
-        2299593274738828,
-        2876842783376400,
-        3626737499500944,
-        4058836709862793,
-        5323208104968339,
-        5584863821326103,
-        4598565251776012,
-        4192844656799383,
-        2666790968545426,
-        2466709378545557,
-        3185851186679193,
-        3569561553139208,
-        4885633884467092,
-        5104411062340879,
-        4976796848426895,
-        4600781991180169,
-        3142855881186572,
-        2648099002502551,
-        2802103105102864,
-        3003317896281608,
-        4736105807993869,
-        4971403710872339,
-        5230801347878158,
-        5402293085147931,
-        3581531626726414,
-        3250600504186518,
-        2861458613110420,
-        2696552942213260,
-        4296322902648591,
-        4556889706651144,
-        5467211245501202,
-        5539760893600141,
-        4027945695506181,
-        3467193425060755,
-        2424938941956109,
-        2472237268033677,
-        3722389911236238,
-        4174274157013895,
-        5112097174412426,
-        5272603995430039,
-        4502895526477200,
-        4062003309833240,
-        2364444329694222,
-        2472216733531400,
-        3341964792169743,
-        3704809670374796,
-        5190186123375508,
-        5656343082343818,
-        5115326724638351,
-        4573265747114394,
-        2965849138978314,
-        2629420323294863,
-        2755926704395278,
-        3308990583735181,
-        4803196552334877,
-        5100038383908116,
-        5075776919113991,
-        5064760463068433,
-        3580428221996560,
-        2940565472140427,
-        2258942615374862,
-        2983532724953234,
-        4337019594989977,
-        4861439798731142,
-        5301184855485838,
-        5207704489832598,
-        3890502179941768,
-        3495777773149973,
-        2710809280687764,
-        2664647776092679,
-        3815838334184457,
-        4290822255339784,
-        5059317126612873,
-        5649720646061462,
-        4388565913106186,
-        3934458620012954,
-        2539263322540690,
-        2649237165812237,
-        3150655811220367,
-        3785078583390990,
-        5086831761529493,
-        5662938541623056,
-        4604055023981843,
-        4449029523240213,
-        2715159683062159,
-        2782249217803284,
-        2850480275589770,
-        3378260085112717,
-        4969195293233935,
-        5280342721475985,
-        5447395475917065,
-        5106528484067863,
-        3228626647312005,
-        2770141035747472,
-        2923039585492499,
-        3189121534725640,
-        4475535645729167,
-        4923028152964367,
-        5325369145369740,
-        5415502121672854,
-        3776149748902794,
-        4240118957863702,
-        2700870058038542,
-        2792150190897684,
-        3039594530867081,
-        3576158487509640,
-        4866955474876951,
-        5315521053499792,
-        5102143321477646,
-        4693127948666895,
-        3074687100707337,
-        2773436885749780,
-        2673467358068244,
-        3125373752118670,
-        4562405250947731,
-        5239667369235978,
-        5461692347525524,
-        5297863370345994,
-        3606842272836229,
-        3323157400114967,
-        2187468857183633,
-        2549210330633350,
-        4111604546005259,
-        4662437053261445,
-        5247320730581387,
-        5268186890123922,
-        4149987727700357,
-        3644213990909199,
-        2307289050827146,
-        2875744077055374,
-        3613543628403214,
-        4069831423487240,
-        5323208776057361,
-        5581564615352851,
-        4610659879681675,
-        4178551274204692,
-        2678884522709263,
-        2460113248303123,
-        3174855936183957,
-        3584954447361543,
-        4882336020672786,
-        5104410391251212,
-        4986692721643406,
-        4590886386661128,
-        3156049349631242,
-        2636005314120980,
-        2796605278398093,
-        3016512035814919,
-        4726210740345995,
-        4975801086163344,
-        5238498331925644,
-        5390198188806679,
-        3593625717629964,
-        3238506681718419,
-        2862557319563921,
-        2704249926260875,
-        4279830765102989,
-        4564585751043462,
-        5472709340510864,
-        5532064043900683,
-        4042238944014213,
-        3449601910104977,
-        2431535340634506,
-        2474436828160524,
-        3708096528510732,
-        4185268870507398,
-        5114296600321417,
-        5269304789456915,
-        4514990154382734,
-        4048809438735253,
-        2376538018206859,
-        2466719846481160,
-        3330969675761037,
-        3719103052969354,
-        5185788747953425,
-        5657442056968200,
-        5127421486761614,
-        4561171253557526,
-        2980141984833160,
-        2618426012323470,
-        2747130342806924,
-        3321085211640716,
-        4794401130401561,
-        5104435759330065,
-        5083473768943878,
-        5054864724331534,
-        3591422667185678,
-        2925173114657930,
-        2255643543491083,
-        2991229708869776,
-        4324925503955478,
-        4871334866379013,
-        5306682950495500,
-        5201107017411987,
-        3908093963333127,
-        3481484658859795,
-        2715206522023953,
-        2666847202001927,
-        3799346062421000,
-        4302916480461063,
-        5061516552521608,
-        5645322062809491,
-        4400660406794121,
-        3917966348249367,
-        2549157987797775,
-        2645939302017675,
-        3134163270890381,
-        3800471477744268,
-        5084633409363091,
-        5662938004750733,
-        4611751873942801,
-        4435835383837843,
-        2729452394699277,
-        2773454064305170,
-        2840584536591241,
-        3390354713018123,
-        4960399871300493,
-        5284740096766862,
-        5458390726412552,
-        5093334210316564,
-        3244019273098885,
-        2755848189892750,
-        2921939536995216,
-        3196818250337799,
-        4463441420476941,
-        4931823574766604,
-        5330867106161803,
-        5406705626128019,
-        3791542509038473,
-        4229123975934611,
-        2714063258047884,
-        2784454549027346,
-        3029698926086279,
-        3588252981197319,
-        4861458587958164,
-        5317719271317133,
-        5112039194694156,
-        4682132832389004,
-        3091179104035336,
-        2760243685740561,
-        2669068774687249,
-        3135269490986380,
-        4552510183299985,
-        5248462791169416,
-        5469389465921937,
-        5287967631609096,
-        3623334410382085,
-        3311063443298068,
-        2188567563506062,
-        2555807534617733,
-        4095112274241801,
-        4675630655923716,
-        5251719179745674,
-        5262688795244431,
-        4163181598798212,
-        3628821364991245,
-        2314984961264264,
-        2874645236516621,
-        3600349623087628,
-        4080826271329543,
-        5323209312928655,
-        5579364921007632,
-        4621654995959434,
-        4164257891478929,
-        2690978211090828,
-        2453517118060561,
-        3164960062967698,
-        3599247964304902,
-        4877938511033104,
-        5104409854248074,
-        4996588594728844,
-        4579891404600967,
-        3169242683727113,
-        2623911625739538,
-        2790007805847819,
-        3030805552758278,
-        4715216160939274,
-        4980198327367565,
-        5246195181886603,
-        5378103292596499,
-        3606819320292490,
-        3225313213273617,
-        2863656160104078,
-        2711946776090762,
-        4262239116060555,
-        4572281929784581,
-        5477107923892878,
-        5524367194201353,
-        4055432815112068,
-        3432010395149199,
-        2438131605226121,
-        2475536876659467,
-        3694902657412874,
-        4197363095759621,
-        5115396514602632,
-        5266005583483920,
-        4527084782419469,
-        4035615567637266,
-        2389731218216202,
-        2461222825213319,
-        3321074071111179,
-        3732296924067081,
-        5181391238444687,
-        5658541031723655,
-        5140615760512652,
-        4549076625651859,
-        2993335319060103,
-        2607431701352076,
-        2739433492846346,
-        3332080462136202,
-        4784506196840470,
-        5108833000403342,
-        5091170484686982,
-        5043869608053644,
-        3602417246592652,
-        2910880134585480,
-        2253444117584009,
-        2998926692917518,
-        4311731767075475,
-        4881229934157956,
-        5312180911287435,
-        5194509545122576,
-        3924586100878854,
-        3467191678787216,
-        2720703140770190,
-        2670146005321094,
-        3782853656439943,
-        4313911194085510,
-        5063715978430471,
-        5639823833580944,
-        4412754900481928,
-        3901474210703508,
-        2559052652923788,
-        2642641438354186,
-        3117670864778251,
-        3816963749507722,
-        5082435057196688,
-        5662937333660811,
-        4620548235400463,
-        4423740890149904,
-        2744844617964043,
-        2764658776589328,
-        2831788309351559,
-        3403548852551434,
-        4951604315280524,
-        5288037960560907,
-        5469385976908040,
-        5081239582541969,
-        3260511276427012,
-        2741555344038029,
-        2919739842652301,
-        3204515100167814,
-        4450247817945611,
-        4940618996699914,
-        5337464578581514,
-        5397909130583184,
-        3806935134825352,
-        4218129128092176,
-        2727256458057098,
-        2777858418784784,
-        3019803187218822,
-        3599247963126278,
-        4855961700908306,
-        5319917623483275,
-        5121935067779467,
-        4672237227869834,
-        3106571461386759,
-        2748149997359119,
-        2664670056957326,
-        3145165363940747,
-        4541515603893262,
-        5257258347189383,
-        5477086584187151,
-        5278071892872199,
-        3639826547796740,
-        3297870109070993,
-        2190765781587340,
-        2562404872688773,
-        4079719648323976,
-        4687724746827267,
-        5255018251499912,
-        5257190834451596,
-        4175275958268420,
-        3613428873290891,
-        2323780248980359,
-        2874645907605643,
-        3587155617641098,
-        4090721607543942,
-        5322110472390029,
-        5576065715034509,
-        4633749489647368,
-        4149964508753294,
-        2704171411100042,
-        2446920987817999,
-        3155064323969167,
-        3613541347030406,
-        4874640647369997,
-        5104409317376136,
-        5006484467814283,
-        4569995800081926,
-        3182436152171783,
-        2611817937358096,
-        2784509845056521,
-        3043999692291590,
-        4704221581663624,
-        4984595702789643,
-        5254991677561866,
-        5364908884758544,
-        3620012922954889,
-        3213219390674447,
-        2864754866426380,
-        2720743137548553,
-        4243547955259274,
-        4579978108525572,
-        5482606018902669,
-        5516670344502023,
-        4068626551992324,
-        3414418880193293,
-        2444728004035463,
-        2477736436786185,
-        3680609274556296,
-        4208357943601924,
-        5116496563101831,
-        5262706377642125,
-        4539179410325131,
-        4021322319260431,
-        2401824906597640,
-        2456825449790854,
-        3310078820484873,
-        3745490929382664,
-        5176993863022605,
-        5658540494851334,
-        5153810034394891,
-        4535882620467088,
-        3007628299132550,
-        2597536902008331,
-        2731736643016968,
-        3344175090041609,
-        4775710775038227,
-        5113230375825291,
-        5099966846144517,
-        5032874357688970,
-        3612312314240650,
-        2896587154512903,
-        2252344069086856,
-        3006623676965132,
-        4299637676172048,
-        4891125001936899,
-        5318778383707146,
-        5186812426987661,
-        3941078372642309,
-        3453998210342542,
-        2726199893603083,
-        2672345431099013,
-        3766361384676486,
-        4326005419337733,
-        5065915404339462,
-        5635425250328973,
-        4425948905797639,
-        3884981938940049,
-        2570046829677578,
-        2638244062931977,
-        3101178324579465,
-        3832356643861001,
-        5079137059184782,
-        5661837285160713,
-        4628245085230349,
-        4410547019182989,
-        2759137463818761,
-        2755863623091214,
-        2822992081980806,
-        3415643480325769,
-        4942808759129354,
-        5291335690006153,
-        5480381361621255,
-        5066945797293966,
-        3275903768127235,
-        2727262498183179,
-        2918639794154891,
-        3212211815648901,
-        4438153726911113,
-        4948315041223305,
-        5344061916783497,
-        5389112769256205,
-        3822327894961159,
-        4207134146163085,
-        2740449658066440,
-        2770162776914446,
-        3009907582437893,
-        3611342456814085,
-        4849365302230671,
-        5322115975649417,
-        5131830940864906,
-        4662341623219721,
-        3123063464714886,
-        2734956797349773,
-        2660271473576331,
-        3156160614436233,
-        4530521024617612,
-        5266053769122822,
-        5484783702452494,
-        5267076642507654,
-        3656318819560195,
-        3285776286471695,
-        2191864487909642,
-        2570101722518788,
-        4063227376560518,
-        4699818837861763,
-        5259416700664199,
-        5250593227944330,
-        4188469829366275,
-        3598036247372937,
-        2331476025199621,
-        2873547067066762,
-        3573961612325640,
-        4101716455255045,
-        5322111143479307,
-        5572766374974859,
-        4645844117552903,
-        4135671126158604,
-        2716265099481609,
-        2440324723488781,
-        3144068939256204,
-        3627834863973765,
-        4870243137730188,
-        5104408646286343,
-        5017479852527498,
-        4559000818021765,
-        3195629486398854,
-        2599724248976526,
-        2780111529979784,
-        3057193831693701,
-        4692127356411399,
-        4988993078080649,
-        5262688661609353,
-        5351714611138317,
-        3633206525617416,
-        3200026056447373,
-        2865853707097481,
-        2728440121465096,
-        4225956306085896,
-        4587674152917892,
-        5487004602284683,
-        5508973494802822,
-        4081820423090179,
-        3395727853609739,
-        2451324268496006,
-        2478836619371784,
-        3666315891830663,
-        4220452168854148,
-        5117596477383174,
-        5258307660041483,
-        4552373549858442,
-        4008128582380173,
-        2415018240955783,
-        2451328428653957,
-        3300183215703943,
-        3759784312108167,
-        5171496975972875,
-        5658540092065541,
-        5167004308145930,
-        4523787992561421,
-        3021921279204997,
-        2586542591036937,
-        2724039793056519,
-        3355170340406024,
-        4765815841477008,
-        5116528105401738,
-        5107663561756677,
-        5021879107324296,
-        3623306893647497,
-        2882294308658182,
-        2250144508830982,
-        3014320660881803,
-        4286443939291917,
-        4901020069584771,
-        5324276344499208,
-        5179115442939531,
-        3957570644405893,
-        3439705096052236,
-        2730597000590473,
-        2674544857008133,
-        3749869112913029,
-        4337000132962308,
-        5069214341876229,
-        5629927021100683,
-        4438043399485574,
-        3868489801525262,
-        2581040872213513,
-        2634946333355144,
-        3084685784249479,
-        3848849049842184,
-        5076938707018380,
-        5661836614070791,
-        4637041446688012,
-        4397353013867275,
-        2774529687083656,
-        2747068335506444,
-        2814195854610053,
-        3427738108231304,
-        4932913825699337,
-        5294633553800328,
-        5491376612247814,
-        5053751657891596,
-        3291296394045187,
-        2711870274918410,
-        2917539611439753,
-        3219908531261189,
-        4424959990162184,
-        4957110463025543,
-        5350659389334408,
-        5379216896301451,
-        3836621009251334,
-        4196139164102923,
-        2753642858075655,
-        2762467135044108,
-        3001111355067140,
-        3622337573091717,
-        4843868415311885,
-        5323214816187783,
-        5141726814081417,
-        4651346372855047,
-        3138455822197381,
-        2722862974750604,
-        2656972401692169,
-        3166056487521544,
-        4519526445210890,
-        5273749679297285,
-        5493580332345612,
-        5256081392142981,
-        3672810957105923,
-        3272582952244749,
-        2194062705990664,
-        2576698926503172,
-        4046735104928133,
-        4711912928896386,
-        5263815149828615,
-        5243995621437192,
-        4200564188836483,
-        3582643621454856,
-        2340271312915589,
-        2872448226528009,
-        3561867252855559,
-        4111611657251844,
-        5321012168854026,
-        5568367657374217,
-        4656839233830791,
-        4120278366022794,
-        2728358787863047,
-        2432629081618443,
-        3135272711885450,
-        3642128246699268,
-        4865845628090506,
-        5103308597786758,
-        5027375591526153,
-        4548005836092804,
-        3208822954843526,
-        2587630694812812,
-        2774613569057414,
-        3071487482854789,
-        4681132777135750,
-        4993390453502728,
-        5270385511439240,
-        5338520203300363,
-        3645300616520967,
-        3187932099630475,
-        2868051925047432,
-        2736136971294983,
-        4208364656912391,
-        4595370331659011,
-        5492502697294602,
-        5500177133475845,
-        4096113805815811,
-        3378136338653961,
-        2459020044715397,
-        2479936667870727,
-        3652022374887430,
-        4231446882347651,
-        5118696391533701,
-        5253908942440841,
-        4564468043546377,
-        3993835199654411,
-        2427111929337222,
-        2445831541603845,
-        3290287476836486,
-        3772978183205894,
-        5167099600681866,
-        5658539555193092,
-        5179099070269193,
-        4510593987376779,
-        3035114613432068,
-        2575548280065544,
-        2717442454723718,
-        3366165456683783,
-        4755920908046990,
-        5119825969195912,
-        5115360411717508,
-        5009784345331975,
-        3634301338836744,
-        2866901816826885,
-        2249044460333957,
-        3020918133301642,
-        4274349848257419,
-        4910915271581570,
-        5329774439508999,
-        5171418459022473,
-        3975162293579396,
-        3426511627607562,
-        2736093753554440,
-        2677843794544900,
-        3733376706931972,
-        4347994712369028,
-        5071413633567493,
-        5624428926221065,
-        4450137893173381,
-        3851997663979532,
-        2590935537470599,
-        2630548957932679,
-        3069292755678470,
-        3864241809977735,
-        5073640843355275,
-        5659637053943046,
-        4645837808276746,
-        4384159008682634,
-        2788822398720647,
-        2738273182008331,
-        2805399627239428,
-        3439832601919111,
-        4923018758051463,
-        5297931417594375,
-        5502371862743301,
-        5039457872512650,
-        3306688885745411,
-        2697577429063688,
-        2916439562942215,
-        3227605246873348,
-        4411766387499783,
-        4964806373331206,
-        5357256861754119,
-        5369320888997897,
-        3852013769387141,
-        4185144182042762,
-        2767935569712646,
-        2754771493173771,
-        2992315127696388,
-        3633332555151748,
-        4837272016634123,
-        5324313522377350,
-        5151622687166856,
-        4640351256708230,
-        3153848313897604,
-        2709669774741386,
-        2652573684093448,
-        3175952360606984,
-        4507432354307465,
-        5282545101230724,
-        5501277450610827,
-        5245086275996036,
-        3688203583024003,
-        3260488995427723,
-        2197360435568391,
-        2583296264705283,
-        4030242833164805,
-        4724007154148610,
-        5267114087365254,
-        5237398149016711,
-        4213758194152067,
-        3566151483909127,
-        2349066734980484,
-        2871349520206856,
-        3548673247409030,
-        4121506993466244,
-        5319913328315529,
-        5565068451401352,
-        4668933861867398,
-        4105984983297161,
-        2740452342157958,
-        2426032951375882,
-        3125376838669321,
-        3655322117666052,
-        4861448252799497,
-        5102208549287045,
-        5037271464611592,
-        4537010854032643,
-        3222016423157125,
-        2575537006431371,
-        2770215119894149,
-        3084681488170372,
-        4669038686101125,
-        4996688183079303,
-        5279182007245703,
-        5325325929680137,
-        3658494219183494,
-        3175838277031178,
-        2870250143128327,
-        2743833821124870,
-        4190773007870086,
-        4601966998772355,
-        5496901414894345,
-        5491380772148868,
-        4109307542696067,
-        3360544823698056,
-        2465616443393668,
-        2481036716369671,
-        3638828503789573,
-        4242441595972099,
-        5119796305815301,
-        5249510359189128,
-        4576562671452040,
-        3979541951146506,
-        2440305129346565,
-        2440334654553604,
-        3281491383683333,
-        3786172188521477,
-        5161602713632009,
-        5658539018320771,
-        5192293344020232,
-        4497399847843338,
-        3049407593373444,
-        2564554103311751,
-        2710845116391173,
-        3377160707179143,
-        4746025974616844,
-        5123123698641287,
-        5124156638957444,
-        4998789229053958,
-        3644196406484743,
-        2852608836754309,
-        2247944411836804,
-        3028615117349385,
-        4261156111508490,
-        4920810339229442,
-        5335272400301063,
-        5163721475105416,
-        3991654565211780,
-        3412218647534985,
-        2742689883797255,
-        2680043220454020,
-        3716884435037443,
-        4360088937490307,
-        5073613059476612,
-        5617831319713927,
-        4462232386861317,
-        3835505392215947,
-        2601929714224390,
-        2627251094138118,
-        3052800215348613,
-        3879634569982342,
-        5071442491189001,
-        5658536871225349,
-        4653534658106634,
-        4370965003367048,
-        2803115244575366,
-        2729478028510090,
-        2797702911496451,
-        3451927229824518,
-        4913123690272518,
-        5301229281257478,
-        5514466624866565,
-        5026263733110280,
-        3323181023160194,
-        2683284583077767,
-        2916438891854726,
-        3234202585075460,
-        4398572784837510,
-        4972502283636869,
-        5363854334173958,
-        5358325504415496,
-        3866307017895045,
-        4174149334200329,
-        2781128769721990,
-        2748175362931210,
-        2983518900325635,
-        3644327537211652,
-        4830675618087562,
-        5325412362915718,
-        5162618206097799,
-        4629356140558982,
-        3169240805597956,
-        2697576086359817,
-        2650373989750407,
-        3185848099343623,
-        4496437774900744,
-        5290241145622916,
-        5508974568876170,
-        5234091025500420,
-        3704695720438659,
-        3247295661200778,
-        2199558653649286,
-        2589893602907395,
-        4013750695619076,
-        4736101245052162,
-        5271512670747397,
-        5229701030881926,
-        4225852553622147,
-        3550758857991174,
-        2358961534324227,
-        2870250679667976,
-        3536578753721349,
-        4132501707090692,
-        5318814487777032,
-        5560669868149511,
-        4681028489773062,
-        4091691734920200,
-        2752546030408326,
-        2419436821133322,
-        3116580477211912,
-        3669615634609412,
-        4855951231532040,
-        5102208012415236,
-        5048266849324807,
-        4526015737885827,
-        3235209757384069,
-        2563443318049802,
-        2765816670599685,
-        3097875627703684,
-        4658044106825477,
-        5001085558370310,
-        5286878991293190,
-        5312131655928968,
-        3670588310218118,
-        3162644942804233,
-        2872448495295878,
-        2751530805172486,
-        4172081847068805,
-        4609663177513475,
-        5502399509904264,
-        5481484899194116,
-        4122501413793922,
-        3342953308742279,
-        2473312219612932,
-        2483236276496262,
-        3624535121064068,
-        4254535821224323,
-        5120896354314628,
-        5244012129960967,
-        4588657299357576,
-        3966348214397321,
-        2453498463573508,
-        2434837633285636,
-        3271595644815877,
-        3799366059488133,
-        5155006180867720,
-        5657439104038403,
-        5205487752120071,
-        4484205842658825,
-        3062600927600387,
-        2553559792340359,
-        2704247778058500,
-        3389255335084678,
-        4735031529427979,
-        5126421562435590,
-        5132953000415107,
-        4986694601279365,
-        3655190985891719,
-        2838315990899588,
-        2247943874967428,
-        3036312101397001,
-        4247962508846217,
-        4929605895380610,
-        5341869872720902,
-        5154924979429639,
-        4008146836975363,
-        3399025179090312,
-        2748186502543366,
-        2682242646363012,
-        3700392163274115,
-        4371083651114755,
-        5075812485385860,
-        5611233713075590,
-        4475426392176901,
-        3819013254670218,
-        2612923890978182,
-        2622853718715654,
-        3037407186646405,
-        3896126975963398,
-        5068144493177097,
-        5656337311097733,
-        4662331019564297,
-        4357771132269063,
-        2818507467840261,
-        2719583229166473,
-        2788906684125827,
-        3465121369226758,
-        4903228756842502,
-        5303427633423749,
-        5525462009579781,
-        5010870570452359,
-        3338573649078146,
-        2668991737223047,
-        2916438220898309,
-        3240799788928772,
-        4384279536460805,
-        4980198328029061,
-        5370451806593798,
-        5347330119832967,
-        3881699777899780,
-        4162054840643464,
-        2794322103948933,
-        2740479721060874,
-        2975822184713859,
-        3655322519140612,
-        4824079219409930,
-        5326511203454213,
-        5172514079183239,
-        4618361024412165,
-        3185732674577156,
-        2685482397847305,
-        2647074917866118,
-        3195743972429063,
-        4484343683997320,
-        5297937055928580,
-        5517771332987018,
-        5221996397725699,
-        3721187992202115,
-        3235201838601482,
-        2202856383226886,
-        2596490941109507,
-        3997258423855620,
-        4748195336086658,
-        5274811608284037,
-        5222004046964870,
-        4237946913092355,
-        3535366232073094,
-        2367756822171267,
-        2869151839128968,
-        3523384748405765,
-        4142397043305092,
-        5317715647238664,
-        5555171638921350,
-        4693123251896326,
-        4076298840566791,
-        2765739230417542,
-        2412840690890633,
-        3106684603995783,
-        3683909017334916,
-        4851553856241032,
-        5100008452287876,
-        5059262234169095,
-        4513921244197891,
-        3247303714201092,
-        2552449141296138,
-        2762517598846596,
-        3111069767236868,
-        4645950015790980,
-        5004383422164614,
-        5295675352750854,
-        5297837736463240,
-        3683781912749574,
-        3150551120204936,
-        2874646713245701,
-        2759227655002374,
-        4154490197895301,
-        4616259710409091,
-        5506798093286536,
-        5472688537736195,
-        4135695284891906,
-        3325361793786375,
-        2481007995701252,
-        2484336324995078,
-        3611341115617540,
-        4265530534848899,
-        5121996268596484,
-        5238513900863750,
-        4601851438891016,
-        3952054831671688,
-        2466691663582852,
-        2430440257863044,
-        3262799551662852,
-        3812559930585989,
-        5149509293817864,
-        5657438567166083,
-        5218682025871239,
-        4469912325715336,
-        3075794396045059,
-        2543664992996743,
-        2697650439857028,
-        3400250451231238,
-        4725136595997834,
-        5128619780384390,
-        5140649716027139,
-        4974599839287045,
-        3665086053670790,
-        2824023010827140,
-        2247943338229124,
-        3042909573685768,
-        4234768771966088,
-        4939500963159554,
-        5347367833513094,
-        5146128618102662,
-        4024639108738819,
-        3384732199017736,
-        2754782632786181,
-        2684442072271876,
-        3683899757292931,
-        4382078364739203,
-        5076912399536260,
-        5604635972350854,
-        4487520885995781,
-        3801421605496585,
-        2623918067731845,
-        2619555854921094,
-        3022014158075396,
-        3911519736098950,
-        5064846629514120,
-        5654137750970116,
-        4671127515370761,
-        4344577127084423,
-        2832800179477253,
-        2710788075668361,
-        2782309345924099,
-        3477215997132166,
-        4892234177435781,
-        5305625985590149,
-        5536457260075268,
-        4996576919291015,
-        3353966140778370,
-        2654698891368198,
-        2916437549810693,
-        3248496504540932,
-        4371085933798405,
-        4987894238334725,
-        5377049279013638,
-        5336334735250566,
-        3895993026407684,
-    }
+
+local sin,cos=math.sin,math.cos
+local fields={}
+local fieldNames={"Afterglow","Solar wind","Binary","Saturn","Quasar","Infinity","Helix","Horizon","Vortex","Iris","Trefoil","Ribbon","Glass","Rose","Hyperdrive","Nova","Aurora","Cascade","Crown","Lattice","Hourglass","Tidal","Prism","Halo","Orbitals","Fireflies","Flux","Gyroscope","Eclipse","Spindle","Thunder","Butterfly","Radiant","Pulse","Sundial","Crossfire","Cosmos","Tornado","Hour hand","Petals","Firefall","Tesseract","Neon fan","Signal","Delta","Corkscrew"}
+-- Each field evaluates position, analytic velocity and perspective scale.
+-- The scalar math below is generated from parametric surface equations.
+-- Scratch variables are reused after their last read to avoid per-point tables.
+-- Afterglow
+fields[1] = function(t, phase, radius, depth, spin)
+    local v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31, v32, v33, v34
+    -- Emitter
+    v1 = t * 0.29
+    v1 = v1 * spin
+    v1 = phase + v1
+    v2 = phase * 2.13
+    v3 = t * 0.54
+    v3 = v2 + v3
+    v2 = 340 * radius
+    v4 = sin(v3)
+    v4 = 46 * v4
+    v2 = 495 + v2
+    v4 = v2 + v4
+    v2 = 137 * depth
+    v2 = 172 + v2
+    v5 = cos(v1)
+    v6 = v4 * v5
+    v1 = sin(v1)
+    v7 = v2 * v1
+    v8 = 96 * v1
+    -- Spatial displacement
+    v9 = 0.005 * v6
+    v10 = 0.008 * v7
+    v11 = 0.65 * t
+    v10 = v9 + v10
+    v11 = v10 + v11
+    v10 = 0.007 * v8
+    v9 = -0.006 * v6
+    v12 = -0.84 * t
+    v13 = 2 * depth
+    v9 = v10 + v9
+    v12 = v9 + v12
+    v13 = v12 + v13
+    v12 = 0.009 * v7
+    v9 = 0.005 * v8
+    v10 = 0.4 * t
+    v9 = v12 + v9
+    v10 = v9 + v10
+    v9 = 0.58 * depth
+    v9 = 0.42 + v9
+    v9 = 5 * v9
+    v12 = sin(v11)
+    v14 = cos(v13)
+    v15 = v12 - v14
+    v15 = v9 * v15
+    v15 = v6 + v15
+    v13 = sin(v13)
+    v6 = cos(v10)
+    v16 = v13 - v6
+    v16 = v9 * v16
+    v16 = v7 + v16
+    v10 = sin(v10)
+    v11 = cos(v11)
+    v7 = v10 - v11
+    v7 = v9 * v7
+    v7 = v8 + v7
+    -- Camera pitch, yaw and roll
+    v8 = 0.29 * t
+    v17 = sin(v8)
+    v17 = 0.095 * v17
+    v18 = 0.33 * t
+    v19 = cos(v18)
+    v19 = 0.11 * v19
+    v20 = 0.49 * t
+    v21 = sin(v20)
+    v21 = 0.057 * v21
+    v21 = -0.2 + v21
+    v22 = cos(v17)
+    v23 = v16 * v22
+    v17 = sin(v17)
+    v24 = v7 * v17
+    v24 = v23 - v24
+    v23 = v16 * v17
+    v25 = v7 * v22
+    v25 = v23 + v25
+    v23 = cos(v19)
+    v26 = v15 * v23
+    v19 = sin(v19)
+    v27 = v25 * v19
+    v27 = v26 - v27
+    v26 = v15 * v19
+    v28 = v25 * v23
+    v28 = v26 + v28
+    v26 = cos(v21)
+    v29 = v27 * v26
+    v21 = sin(v21)
+    v30 = v24 * v21
+    v30 = v29 - v30
+    v29 = v27 * v21
+    v31 = v24 * v26
+    v31 = v29 + v31
+    -- Projection
+    v28 = 1560 - v28
+    v29 = 1560 / v28
+    v32 = v30 * v29
+    v33 = v31 * v29
+    -- Analytic velocity through the projection
+    v3 = cos(v3)
+    v3 = v3 * 0.54
+    v3 = 46 * v3
+    v34 = 0.29 * spin
+    v1 = -1 * v1
+    v1 = v1 * v34
+    v3 = v3 * v5
+    v1 = v4 * v1
+    v1 = v3 + v1
+    v3 = 0.005 * v1
+    v34 = v5 * v34
+    v2 = v2 * v34
+    v5 = 0.008 * v2
+    v5 = v3 + v5
+    v5 = v5 + 0.65
+    v11 = v11 * v5
+    v34 = 96 * v34
+    v3 = 0.007 * v34
+    v4 = -0.006 * v1
+    v4 = v3 + v4
+    v4 = v4 + -0.84
+    v13 = -1 * v13
+    v13 = v13 * v4
+    v13 = v11 - v13
+    v13 = v9 * v13
+    v13 = v1 + v13
+    v18 = sin(v18)
+    v18 = -1 * v18
+    v18 = v18 * 0.33
+    v18 = 0.11 * v18
+    v1 = -1 * v19
+    v1 = v1 * v18
+    v11 = v13 * v23
+    v3 = v15 * v1
+    v3 = v11 + v3
+    v4 = v14 * v4
+    v14 = 0.009 * v2
+    v11 = 0.005 * v34
+    v11 = v14 + v11
+    v11 = v11 + 0.4
+    v10 = -1 * v10
+    v10 = v10 * v11
+    v10 = v4 - v10
+    v10 = v9 * v10
+    v10 = v2 + v10
+    v8 = cos(v8)
+    v8 = v8 * 0.29
+    v8 = 0.095 * v8
+    v2 = v22 * v8
+    v4 = v10 * v17
+    v14 = v16 * v2
+    v14 = v4 + v14
+    v11 = v6 * v11
+    v12 = -1 * v12
+    v5 = v12 * v5
+    v5 = v11 - v5
+    v5 = v9 * v5
+    v5 = v34 + v5
+    v34 = -1 * v17
+    v8 = v34 * v8
+    v34 = v5 * v22
+    v9 = v7 * v8
+    v9 = v34 + v9
+    v9 = v14 + v9
+    v18 = v23 * v18
+    v14 = v9 * v19
+    v34 = v25 * v18
+    v34 = v14 + v34
+    v34 = v3 - v34
+    v20 = cos(v20)
+    v20 = v20 * 0.49
+    v20 = 0.057 * v20
+    v3 = -1 * v21
+    v3 = v3 * v20
+    v14 = v34 * v26
+    v11 = v27 * v3
+    v11 = v14 + v11
+    v22 = v10 * v22
+    v8 = v16 * v8
+    v8 = v22 + v8
+    v17 = v5 * v17
+    v2 = v7 * v2
+    v2 = v17 + v2
+    v2 = v8 - v2
+    v20 = v26 * v20
+    v8 = v2 * v21
+    v17 = v24 * v20
+    v17 = v8 + v17
+    v17 = v11 - v17
+    v19 = v13 * v19
+    v18 = v15 * v18
+    v18 = v19 + v18
+    v23 = v9 * v23
+    v1 = v25 * v1
+    v1 = v23 + v1
+    v1 = v18 + v1
+    v1 = 0 - v1
+    v1 = v29 * v1
+    v1 = 0 - v1
+    v28 = v1 / v28
+    v17 = v17 * v29
+    v30 = v30 * v28
+    v30 = v17 + v30
+    v21 = v34 * v21
+    v20 = v27 * v20
+    v20 = v21 + v20
+    v26 = v2 * v26
+    v3 = v24 * v3
+    v3 = v26 + v3
+    v3 = v20 + v3
+    v3 = v3 * v29
+    v28 = v31 * v28
+    v28 = v3 + v28
+    return v32, v33, v30, v28, v29
 end
-assemble(masks,clipData)
 
+-- Solar wind
+fields[2] = function(t, phase, radius, depth, spin)
+    local v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31, v32, v33, v34, v35, v36
+    -- Emitter
+    v1 = t * 0.56
+    v1 = v1 * spin
+    v1 = phase + v1
+    v2 = phase * 2.13
+    v3 = t * 0.54
+    v3 = v2 + v3
+    v2 = cos(v1)
+    v2 = 784 * v2
+    v4 = 2 * v1
+    v5 = sin(v4)
+    v5 = 123 * v5
+    v6 = cos(v3)
+    v6 = 65 * v6
+    v7 = v1 + t
+    v8 = sin(v7)
+    v8 = 133 * v8
+    v6 = v5 + v6
+    v8 = v6 + v8
+    v6 = 5 * depth
+    v6 = v1 + v6
+    v5 = sin(v6)
+    v5 = 263 * v5
+    -- Spatial displacement
+    v9 = 0.005 * v2
+    v10 = 0.008 * v8
+    v11 = 0.65 * t
+    v10 = v9 + v10
+    v11 = v10 + v11
+    v11 = v11 + 0.73
+    v10 = 0.007 * v5
+    v9 = -0.006 * v2
+    v12 = -0.84 * t
+    v13 = 2 * depth
+    v9 = v10 + v9
+    v12 = v9 + v12
+    v13 = v12 + v13
+    v12 = 0.009 * v8
+    v9 = 0.005 * v5
+    v10 = 0.4 * t
+    v9 = v12 + v9
+    v10 = v9 + v10
+    v10 = v10 + 0.73
+    v9 = 0.58 * depth
+    v9 = 0.42 + v9
+    v9 = 21 * v9
+    v12 = sin(v11)
+    v14 = cos(v13)
+    v15 = v12 - v14
+    v15 = v9 * v15
+    v15 = v2 + v15
+    v13 = sin(v13)
+    v2 = cos(v10)
+    v16 = v13 - v2
+    v16 = v9 * v16
+    v16 = v8 + v16
+    v10 = sin(v10)
+    v11 = cos(v11)
+    v8 = v10 - v11
+    v8 = v9 * v8
+    v8 = v5 + v8
+    -- Camera pitch, yaw and roll
+    v5 = 0.29 * t
+    v5 = 0.73 + v5
+    v17 = sin(v5)
+    v17 = 0.095 * v17
+    v18 = 0.33 * t
+    v18 = 0.73 + v18
+    v19 = cos(v18)
+    v19 = 0.11 * v19
+    v20 = 0.49 * t
+    v20 = 0.73 + v20
+    v21 = sin(v20)
+    v21 = 0.057 * v21
+    v21 = 0.03 + v21
+    v22 = cos(v17)
+    v23 = v16 * v22
+    v17 = sin(v17)
+    v24 = v8 * v17
+    v24 = v23 - v24
+    v23 = v16 * v17
+    v25 = v8 * v22
+    v25 = v23 + v25
+    v23 = cos(v19)
+    v26 = v15 * v23
+    v19 = sin(v19)
+    v27 = v25 * v19
+    v27 = v26 - v27
+    v26 = v15 * v19
+    v28 = v25 * v23
+    v28 = v26 + v28
+    v26 = cos(v21)
+    v29 = v27 * v26
+    v21 = sin(v21)
+    v30 = v24 * v21
+    v30 = v29 - v30
+    v29 = v27 * v21
+    v31 = v24 * v26
+    v31 = v29 + v31
+    -- Projection
+    v28 = 1560 - v28
+    v29 = 1560 / v28
+    v32 = v30 * v29
+    v33 = v31 * v29
+    -- Analytic velocity through the projection
+    v34 = 0.56 * spin
+    v1 = sin(v1)
+    v1 = -1 * v1
+    v1 = v1 * v34
+    v1 = 784 * v1
+    v35 = 0.005 * v1
+    v36 = 2 * v34
+    v4 = cos(v4)
+    v36 = v4 * v36
+    v36 = 123 * v36
+    v3 = sin(v3)
+    v3 = -1 * v3
+    v3 = v3 * 0.54
+    v3 = 65 * v3
+    v3 = v36 + v3
+    v36 = v34 + 1
+    v7 = cos(v7)
+    v36 = v7 * v36
+    v36 = 133 * v36
+    v36 = v3 + v36
+    v3 = 0.008 * v36
+    v3 = v35 + v3
+    v3 = v3 + 0.65
+    v11 = v11 * v3
+    v6 = cos(v6)
+    v34 = v6 * v34
+    v34 = 263 * v34
+    v6 = 0.007 * v34
+    v35 = -0.006 * v1
+    v35 = v6 + v35
+    v35 = v35 + -0.84
+    v13 = -1 * v13
+    v13 = v13 * v35
+    v13 = v11 - v13
+    v13 = v9 * v13
+    v13 = v1 + v13
+    v18 = sin(v18)
+    v18 = -1 * v18
+    v18 = v18 * 0.33
+    v18 = 0.11 * v18
+    v1 = -1 * v19
+    v1 = v1 * v18
+    v11 = v13 * v23
+    v6 = v15 * v1
+    v6 = v11 + v6
+    v35 = v14 * v35
+    v14 = 0.009 * v36
+    v11 = 0.005 * v34
+    v11 = v14 + v11
+    v11 = v11 + 0.4
+    v10 = -1 * v10
+    v10 = v10 * v11
+    v10 = v35 - v10
+    v10 = v9 * v10
+    v10 = v36 + v10
+    v5 = cos(v5)
+    v5 = v5 * 0.29
+    v5 = 0.095 * v5
+    v36 = v22 * v5
+    v35 = v10 * v17
+    v14 = v16 * v36
+    v14 = v35 + v14
+    v11 = v2 * v11
+    v12 = -1 * v12
+    v3 = v12 * v3
+    v3 = v11 - v3
+    v3 = v9 * v3
+    v3 = v34 + v3
+    v34 = -1 * v17
+    v5 = v34 * v5
+    v34 = v3 * v22
+    v9 = v8 * v5
+    v9 = v34 + v9
+    v9 = v14 + v9
+    v18 = v23 * v18
+    v14 = v9 * v19
+    v34 = v25 * v18
+    v34 = v14 + v34
+    v34 = v6 - v34
+    v20 = cos(v20)
+    v20 = v20 * 0.49
+    v20 = 0.057 * v20
+    v6 = -1 * v21
+    v6 = v6 * v20
+    v14 = v34 * v26
+    v11 = v27 * v6
+    v11 = v14 + v11
+    v22 = v10 * v22
+    v5 = v16 * v5
+    v5 = v22 + v5
+    v17 = v3 * v17
+    v36 = v8 * v36
+    v36 = v17 + v36
+    v36 = v5 - v36
+    v20 = v26 * v20
+    v5 = v36 * v21
+    v17 = v24 * v20
+    v17 = v5 + v17
+    v17 = v11 - v17
+    v19 = v13 * v19
+    v18 = v15 * v18
+    v18 = v19 + v18
+    v23 = v9 * v23
+    v1 = v25 * v1
+    v1 = v23 + v1
+    v1 = v18 + v1
+    v1 = 0 - v1
+    v1 = v29 * v1
+    v1 = 0 - v1
+    v28 = v1 / v28
+    v17 = v17 * v29
+    v30 = v30 * v28
+    v30 = v17 + v30
+    v21 = v34 * v21
+    v20 = v27 * v20
+    v20 = v21 + v20
+    v26 = v36 * v26
+    v6 = v24 * v6
+    v6 = v26 + v6
+    v6 = v20 + v6
+    v6 = v6 * v29
+    v28 = v31 * v28
+    v28 = v6 + v28
+    return v32, v33, v30, v28, v29
+end
 
+-- Binary
+fields[3] = function(t, phase, radius, depth, spin)
+    local v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31, v32, v33, v34
+    -- Emitter
+    v1 = t * 0.43
+    v1 = v1 * spin
+    v1 = phase + v1
+    v2 = phase * 2.13
+    v3 = t * 0.54
+    v3 = v2 + v3
+    v2 = spin * 386
+    v4 = 247 * radius
+    v4 = 69 + v4
+    v5 = cos(v1)
+    v6 = v4 * v5
+    v6 = v2 + v6
+    v1 = sin(v1)
+    v2 = 187 * v1
+    v7 = spin * 69
+    v7 = v2 + v7
+    v2 = sin(v3)
+    v2 = 185 * v2
+    -- Spatial displacement
+    v8 = 0.005 * v6
+    v9 = 0.008 * v7
+    v10 = 0.65 * t
+    v9 = v8 + v9
+    v10 = v9 + v10
+    v10 = v10 + 1.46
+    v9 = 0.007 * v2
+    v8 = -0.006 * v6
+    v11 = -0.84 * t
+    v12 = 2 * depth
+    v8 = v9 + v8
+    v11 = v8 + v11
+    v12 = v11 + v12
+    v11 = 0.009 * v7
+    v8 = 0.005 * v2
+    v9 = 0.4 * t
+    v8 = v11 + v8
+    v9 = v8 + v9
+    v9 = v9 + 1.46
+    v8 = 0.58 * depth
+    v8 = 0.42 + v8
+    v8 = 6 * v8
+    v11 = sin(v10)
+    v13 = cos(v12)
+    v14 = v11 - v13
+    v14 = v8 * v14
+    v14 = v6 + v14
+    v12 = sin(v12)
+    v6 = cos(v9)
+    v15 = v12 - v6
+    v15 = v8 * v15
+    v15 = v7 + v15
+    v9 = sin(v9)
+    v10 = cos(v10)
+    v7 = v9 - v10
+    v7 = v8 * v7
+    v7 = v2 + v7
+    -- Camera pitch, yaw and roll
+    v2 = 0.29 * t
+    v2 = 1.46 + v2
+    v16 = sin(v2)
+    v16 = 0.095 * v16
+    v17 = 0.33 * t
+    v17 = 1.46 + v17
+    v18 = cos(v17)
+    v18 = 0.11 * v18
+    v19 = 0.49 * t
+    v19 = 1.46 + v19
+    v20 = sin(v19)
+    v20 = 0.057 * v20
+    v20 = -0.16 + v20
+    v21 = cos(v16)
+    v22 = v15 * v21
+    v16 = sin(v16)
+    v23 = v7 * v16
+    v23 = v22 - v23
+    v22 = v15 * v16
+    v24 = v7 * v21
+    v24 = v22 + v24
+    v22 = cos(v18)
+    v25 = v14 * v22
+    v18 = sin(v18)
+    v26 = v24 * v18
+    v26 = v25 - v26
+    v25 = v14 * v18
+    v27 = v24 * v22
+    v27 = v25 + v27
+    v25 = cos(v20)
+    v28 = v26 * v25
+    v20 = sin(v20)
+    v29 = v23 * v20
+    v29 = v28 - v29
+    v28 = v26 * v20
+    v30 = v23 * v25
+    v30 = v28 + v30
+    -- Projection
+    v27 = 1560 - v27
+    v28 = 1560 / v27
+    v31 = v29 * v28
+    v32 = v30 * v28
+    -- Analytic velocity through the projection
+    v33 = 0.43 * spin
+    v1 = -1 * v1
+    v1 = v1 * v33
+    v1 = v4 * v1
+    v4 = 0.005 * v1
+    v33 = v5 * v33
+    v33 = 187 * v33
+    v5 = 0.008 * v33
+    v5 = v4 + v5
+    v5 = v5 + 0.65
+    v10 = v10 * v5
+    v3 = cos(v3)
+    v3 = v3 * 0.54
+    v3 = 185 * v3
+    v4 = 0.007 * v3
+    v34 = -0.006 * v1
+    v34 = v4 + v34
+    v34 = v34 + -0.84
+    v12 = -1 * v12
+    v12 = v12 * v34
+    v12 = v10 - v12
+    v12 = v8 * v12
+    v12 = v1 + v12
+    v17 = sin(v17)
+    v17 = -1 * v17
+    v17 = v17 * 0.33
+    v17 = 0.11 * v17
+    v1 = -1 * v18
+    v1 = v1 * v17
+    v10 = v12 * v22
+    v4 = v14 * v1
+    v4 = v10 + v4
+    v34 = v13 * v34
+    v13 = 0.009 * v33
+    v10 = 0.005 * v3
+    v10 = v13 + v10
+    v10 = v10 + 0.4
+    v9 = -1 * v9
+    v9 = v9 * v10
+    v9 = v34 - v9
+    v9 = v8 * v9
+    v9 = v33 + v9
+    v2 = cos(v2)
+    v2 = v2 * 0.29
+    v2 = 0.095 * v2
+    v33 = v21 * v2
+    v34 = v9 * v16
+    v13 = v15 * v33
+    v13 = v34 + v13
+    v10 = v6 * v10
+    v11 = -1 * v11
+    v5 = v11 * v5
+    v5 = v10 - v5
+    v5 = v8 * v5
+    v5 = v3 + v5
+    v3 = -1 * v16
+    v2 = v3 * v2
+    v3 = v5 * v21
+    v8 = v7 * v2
+    v8 = v3 + v8
+    v8 = v13 + v8
+    v17 = v22 * v17
+    v13 = v8 * v18
+    v3 = v24 * v17
+    v3 = v13 + v3
+    v3 = v4 - v3
+    v19 = cos(v19)
+    v19 = v19 * 0.49
+    v19 = 0.057 * v19
+    v4 = -1 * v20
+    v4 = v4 * v19
+    v13 = v3 * v25
+    v10 = v26 * v4
+    v10 = v13 + v10
+    v21 = v9 * v21
+    v2 = v15 * v2
+    v2 = v21 + v2
+    v16 = v5 * v16
+    v33 = v7 * v33
+    v33 = v16 + v33
+    v33 = v2 - v33
+    v19 = v25 * v19
+    v2 = v33 * v20
+    v16 = v23 * v19
+    v16 = v2 + v16
+    v16 = v10 - v16
+    v18 = v12 * v18
+    v17 = v14 * v17
+    v17 = v18 + v17
+    v22 = v8 * v22
+    v1 = v24 * v1
+    v1 = v22 + v1
+    v1 = v17 + v1
+    v1 = 0 - v1
+    v1 = v28 * v1
+    v1 = 0 - v1
+    v27 = v1 / v27
+    v16 = v16 * v28
+    v29 = v29 * v27
+    v29 = v16 + v29
+    v20 = v3 * v20
+    v19 = v26 * v19
+    v19 = v20 + v19
+    v25 = v33 * v25
+    v4 = v23 * v4
+    v4 = v25 + v4
+    v4 = v19 + v4
+    v4 = v4 * v28
+    v27 = v30 * v27
+    v27 = v4 + v27
+    return v31, v32, v29, v27, v28
+end
+
+-- Saturn
+fields[4] = function(t, phase, radius, depth, spin)
+    local v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31, v32, v33, v34
+    -- Emitter
+    v1 = t * 0.44
+    v1 = v1 * spin
+    v1 = phase + v1
+    v2 = 0.42 * radius
+    v2 = 0.7 + v2
+    v3 = cos(v1)
+    v4 = 738 * v2
+    v5 = v4 * v3
+    v1 = sin(v1)
+    v2 = 152 * v2
+    v6 = v2 * v1
+    v7 = 346 * v1
+    -- Spatial displacement
+    v8 = 0.005 * v5
+    v9 = 0.008 * v6
+    v10 = 0.65 * t
+    v9 = v8 + v9
+    v10 = v9 + v10
+    v10 = v10 + 2.19
+    v9 = 0.007 * v7
+    v8 = -0.006 * v5
+    v11 = -0.84 * t
+    v12 = 2 * depth
+    v8 = v9 + v8
+    v11 = v8 + v11
+    v12 = v11 + v12
+    v11 = 0.009 * v6
+    v8 = 0.005 * v7
+    v9 = 0.4 * t
+    v8 = v11 + v8
+    v9 = v8 + v9
+    v9 = v9 + 2.19
+    v8 = 0.58 * depth
+    v8 = 0.42 + v8
+    v8 = 3 * v8
+    v11 = sin(v10)
+    v13 = cos(v12)
+    v14 = v11 - v13
+    v14 = v8 * v14
+    v14 = v5 + v14
+    v12 = sin(v12)
+    v5 = cos(v9)
+    v15 = v12 - v5
+    v15 = v8 * v15
+    v15 = v6 + v15
+    v9 = sin(v9)
+    v10 = cos(v10)
+    v6 = v9 - v10
+    v6 = v8 * v6
+    v6 = v7 + v6
+    -- Camera pitch, yaw and roll
+    v7 = 0.29 * t
+    v7 = 2.19 + v7
+    v16 = sin(v7)
+    v16 = 0.095 * v16
+    v17 = 0.33 * t
+    v17 = 2.19 + v17
+    v18 = cos(v17)
+    v18 = 0.11 * v18
+    v19 = 0.49 * t
+    v19 = 2.19 + v19
+    v20 = sin(v19)
+    v20 = 0.057 * v20
+    v20 = -0.31 + v20
+    v21 = cos(v16)
+    v22 = v15 * v21
+    v16 = sin(v16)
+    v23 = v6 * v16
+    v23 = v22 - v23
+    v22 = v15 * v16
+    v24 = v6 * v21
+    v24 = v22 + v24
+    v22 = cos(v18)
+    v25 = v14 * v22
+    v18 = sin(v18)
+    v26 = v24 * v18
+    v26 = v25 - v26
+    v25 = v14 * v18
+    v27 = v24 * v22
+    v27 = v25 + v27
+    v25 = cos(v20)
+    v28 = v26 * v25
+    v20 = sin(v20)
+    v29 = v23 * v20
+    v29 = v28 - v29
+    v28 = v26 * v20
+    v30 = v23 * v25
+    v30 = v28 + v30
+    -- Projection
+    v27 = 1560 - v27
+    v28 = 1560 / v27
+    v31 = v29 * v28
+    v32 = v30 * v28
+    -- Analytic velocity through the projection
+    v33 = 0.44 * spin
+    v1 = -1 * v1
+    v1 = v1 * v33
+    v1 = v4 * v1
+    v4 = 0.005 * v1
+    v33 = v3 * v33
+    v2 = v2 * v33
+    v3 = 0.008 * v2
+    v3 = v4 + v3
+    v3 = v3 + 0.65
+    v10 = v10 * v3
+    v33 = 346 * v33
+    v4 = 0.007 * v33
+    v34 = -0.006 * v1
+    v34 = v4 + v34
+    v34 = v34 + -0.84
+    v12 = -1 * v12
+    v12 = v12 * v34
+    v12 = v10 - v12
+    v12 = v8 * v12
+    v12 = v1 + v12
+    v17 = sin(v17)
+    v17 = -1 * v17
+    v17 = v17 * 0.33
+    v17 = 0.11 * v17
+    v1 = -1 * v18
+    v1 = v1 * v17
+    v10 = v12 * v22
+    v4 = v14 * v1
+    v4 = v10 + v4
+    v34 = v13 * v34
+    v13 = 0.009 * v2
+    v10 = 0.005 * v33
+    v10 = v13 + v10
+    v10 = v10 + 0.4
+    v9 = -1 * v9
+    v9 = v9 * v10
+    v9 = v34 - v9
+    v9 = v8 * v9
+    v9 = v2 + v9
+    v7 = cos(v7)
+    v7 = v7 * 0.29
+    v7 = 0.095 * v7
+    v2 = v21 * v7
+    v34 = v9 * v16
+    v13 = v15 * v2
+    v13 = v34 + v13
+    v10 = v5 * v10
+    v11 = -1 * v11
+    v3 = v11 * v3
+    v3 = v10 - v3
+    v3 = v8 * v3
+    v3 = v33 + v3
+    v33 = -1 * v16
+    v7 = v33 * v7
+    v33 = v3 * v21
+    v8 = v6 * v7
+    v8 = v33 + v8
+    v8 = v13 + v8
+    v17 = v22 * v17
+    v13 = v8 * v18
+    v33 = v24 * v17
+    v33 = v13 + v33
+    v33 = v4 - v33
+    v19 = cos(v19)
+    v19 = v19 * 0.49
+    v19 = 0.057 * v19
+    v4 = -1 * v20
+    v4 = v4 * v19
+    v13 = v33 * v25
+    v10 = v26 * v4
+    v10 = v13 + v10
+    v21 = v9 * v21
+    v7 = v15 * v7
+    v7 = v21 + v7
+    v16 = v3 * v16
+    v2 = v6 * v2
+    v2 = v16 + v2
+    v2 = v7 - v2
+    v19 = v25 * v19
+    v7 = v2 * v20
+    v16 = v23 * v19
+    v16 = v7 + v16
+    v16 = v10 - v16
+    v18 = v12 * v18
+    v17 = v14 * v17
+    v17 = v18 + v17
+    v22 = v8 * v22
+    v1 = v24 * v1
+    v1 = v22 + v1
+    v1 = v17 + v1
+    v1 = 0 - v1
+    v1 = v28 * v1
+    v1 = 0 - v1
+    v27 = v1 / v27
+    v16 = v16 * v28
+    v29 = v29 * v27
+    v29 = v16 + v29
+    v20 = v33 * v20
+    v19 = v26 * v19
+    v19 = v20 + v19
+    v25 = v2 * v25
+    v4 = v23 * v4
+    v4 = v25 + v4
+    v4 = v19 + v4
+    v4 = v4 * v28
+    v27 = v30 * v27
+    v27 = v4 + v27
+    return v31, v32, v29, v27, v28
+end
+
+-- Quasar
+fields[5] = function(t, phase, radius, depth, spin)
+    local v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31, v32, v33, v34
+    -- Emitter
+    v1 = t * 0.54
+    v2 = v1 * spin
+    v2 = phase + v2
+    v3 = phase * 2.13
+    v1 = v3 + v1
+    v3 = cos(v2)
+    v3 = 710 * v3
+    v4 = 167 * radius
+    v4 = 168 + v4
+    v5 = 3 * v2
+    v5 = v5 + t
+    v6 = sin(v5)
+    v6 = v4 * v6
+    v7 = cos(v1)
+    v7 = 195 * v7
+    -- Spatial displacement
+    v8 = 0.005 * v3
+    v9 = 0.008 * v6
+    v10 = 0.65 * t
+    v9 = v8 + v9
+    v10 = v9 + v10
+    v10 = v10 + 2.92
+    v9 = 0.007 * v7
+    v8 = -0.006 * v3
+    v11 = -0.84 * t
+    v12 = 2 * depth
+    v8 = v9 + v8
+    v11 = v8 + v11
+    v12 = v11 + v12
+    v11 = 0.009 * v6
+    v8 = 0.005 * v7
+    v9 = 0.4 * t
+    v8 = v11 + v8
+    v9 = v8 + v9
+    v9 = v9 + 2.92
+    v8 = 0.58 * depth
+    v8 = 0.42 + v8
+    v8 = 8 * v8
+    v11 = sin(v10)
+    v13 = cos(v12)
+    v14 = v11 - v13
+    v14 = v8 * v14
+    v14 = v3 + v14
+    v12 = sin(v12)
+    v3 = cos(v9)
+    v15 = v12 - v3
+    v15 = v8 * v15
+    v15 = v6 + v15
+    v9 = sin(v9)
+    v10 = cos(v10)
+    v6 = v9 - v10
+    v6 = v8 * v6
+    v6 = v7 + v6
+    -- Camera pitch, yaw and roll
+    v7 = 0.29 * t
+    v7 = 2.92 + v7
+    v16 = sin(v7)
+    v16 = 0.095 * v16
+    v17 = 0.33 * t
+    v17 = 2.92 + v17
+    v18 = cos(v17)
+    v18 = 0.11 * v18
+    v19 = 0.49 * t
+    v19 = 2.92 + v19
+    v20 = sin(v19)
+    v20 = 0.057 * v20
+    v20 = 0.12 + v20
+    v21 = cos(v16)
+    v22 = v15 * v21
+    v16 = sin(v16)
+    v23 = v6 * v16
+    v23 = v22 - v23
+    v22 = v15 * v16
+    v24 = v6 * v21
+    v24 = v22 + v24
+    v22 = cos(v18)
+    v25 = v14 * v22
+    v18 = sin(v18)
+    v26 = v24 * v18
+    v26 = v25 - v26
+    v25 = v14 * v18
+    v27 = v24 * v22
+    v27 = v25 + v27
+    v25 = cos(v20)
+    v28 = v26 * v25
+    v20 = sin(v20)
+    v29 = v23 * v20
+    v29 = v28 - v29
+    v28 = v26 * v20
+    v30 = v23 * v25
+    v30 = v28 + v30
+    -- Projection
+    v27 = 1560 - v27
+    v28 = 1560 / v27
+    v31 = v29 * v28
+    v32 = v30 * v28
+    -- Analytic velocity through the projection
+    v33 = 0.54 * spin
+    v2 = sin(v2)
+    v2 = -1 * v2
+    v2 = v2 * v33
+    v2 = 710 * v2
+    v34 = 0.005 * v2
+    v33 = 3 * v33
+    v33 = v33 + 1
+    v5 = cos(v5)
+    v33 = v5 * v33
+    v33 = v4 * v33
+    v4 = 0.008 * v33
+    v4 = v34 + v4
+    v4 = v4 + 0.65
+    v10 = v10 * v4
+    v1 = sin(v1)
+    v1 = -1 * v1
+    v1 = v1 * 0.54
+    v1 = 195 * v1
+    v34 = 0.007 * v1
+    v5 = -0.006 * v2
+    v5 = v34 + v5
+    v5 = v5 + -0.84
+    v12 = -1 * v12
+    v12 = v12 * v5
+    v12 = v10 - v12
+    v12 = v8 * v12
+    v12 = v2 + v12
+    v17 = sin(v17)
+    v17 = -1 * v17
+    v17 = v17 * 0.33
+    v17 = 0.11 * v17
+    v2 = -1 * v18
+    v2 = v2 * v17
+    v10 = v12 * v22
+    v34 = v14 * v2
+    v34 = v10 + v34
+    v5 = v13 * v5
+    v13 = 0.009 * v33
+    v10 = 0.005 * v1
+    v10 = v13 + v10
+    v10 = v10 + 0.4
+    v9 = -1 * v9
+    v9 = v9 * v10
+    v9 = v5 - v9
+    v9 = v8 * v9
+    v9 = v33 + v9
+    v7 = cos(v7)
+    v7 = v7 * 0.29
+    v7 = 0.095 * v7
+    v33 = v21 * v7
+    v5 = v9 * v16
+    v13 = v15 * v33
+    v13 = v5 + v13
+    v10 = v3 * v10
+    v11 = -1 * v11
+    v4 = v11 * v4
+    v4 = v10 - v4
+    v4 = v8 * v4
+    v4 = v1 + v4
+    v1 = -1 * v16
+    v7 = v1 * v7
+    v1 = v4 * v21
+    v8 = v6 * v7
+    v8 = v1 + v8
+    v8 = v13 + v8
+    v17 = v22 * v17
+    v13 = v8 * v18
+    v1 = v24 * v17
+    v1 = v13 + v1
+    v1 = v34 - v1
+    v19 = cos(v19)
+    v19 = v19 * 0.49
+    v19 = 0.057 * v19
+    v34 = -1 * v20
+    v34 = v34 * v19
+    v13 = v1 * v25
+    v10 = v26 * v34
+    v10 = v13 + v10
+    v21 = v9 * v21
+    v7 = v15 * v7
+    v7 = v21 + v7
+    v16 = v4 * v16
+    v33 = v6 * v33
+    v33 = v16 + v33
+    v33 = v7 - v33
+    v19 = v25 * v19
+    v7 = v33 * v20
+    v16 = v23 * v19
+    v16 = v7 + v16
+    v16 = v10 - v16
+    v18 = v12 * v18
+    v17 = v14 * v17
+    v17 = v18 + v17
+    v22 = v8 * v22
+    v2 = v24 * v2
+    v2 = v22 + v2
+    v2 = v17 + v2
+    v2 = 0 - v2
+    v2 = v28 * v2
+    v2 = 0 - v2
+    v27 = v2 / v27
+    v16 = v16 * v28
+    v29 = v29 * v27
+    v29 = v16 + v29
+    v20 = v1 * v20
+    v19 = v26 * v19
+    v19 = v20 + v19
+    v25 = v33 * v25
+    v34 = v23 * v34
+    v34 = v25 + v34
+    v34 = v19 + v34
+    v34 = v34 * v28
+    v27 = v30 * v27
+    v27 = v34 + v27
+    return v31, v32, v29, v27, v28
+end
+
+-- Infinity
+fields[6] = function(t, phase, radius, depth, spin)
+    local v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31, v32, v33, v34, v35
+    -- Emitter
+    v1 = t * 0.46
+    v1 = v1 * spin
+    v1 = phase + v1
+    v2 = sin(v1)
+    v3 = 665 * v2
+    v4 = 119 * radius
+    v4 = 214 + v4
+    v5 = 2 * v1
+    v6 = sin(v5)
+    v6 = v4 * v6
+    v1 = cos(v1)
+    v7 = 274 * v1
+    -- Spatial displacement
+    v8 = 0.005 * v3
+    v9 = 0.008 * v6
+    v10 = 0.65 * t
+    v9 = v8 + v9
+    v10 = v9 + v10
+    v10 = v10 + 3.65
+    v9 = 0.007 * v7
+    v8 = -0.006 * v3
+    v11 = -0.84 * t
+    v12 = 2 * depth
+    v8 = v9 + v8
+    v11 = v8 + v11
+    v12 = v11 + v12
+    v11 = 0.009 * v6
+    v8 = 0.005 * v7
+    v9 = 0.4 * t
+    v8 = v11 + v8
+    v9 = v8 + v9
+    v9 = v9 + 3.65
+    v8 = 0.58 * depth
+    v8 = 0.42 + v8
+    v8 = 9 * v8
+    v11 = sin(v10)
+    v13 = cos(v12)
+    v14 = v11 - v13
+    v14 = v8 * v14
+    v14 = v3 + v14
+    v12 = sin(v12)
+    v3 = cos(v9)
+    v15 = v12 - v3
+    v15 = v8 * v15
+    v15 = v6 + v15
+    v9 = sin(v9)
+    v10 = cos(v10)
+    v6 = v9 - v10
+    v6 = v8 * v6
+    v6 = v7 + v6
+    -- Camera pitch, yaw and roll
+    v7 = 0.29 * t
+    v7 = 3.65 + v7
+    v16 = sin(v7)
+    v16 = 0.095 * v16
+    v17 = 0.33 * t
+    v17 = 3.65 + v17
+    v18 = cos(v17)
+    v18 = 0.11 * v18
+    v19 = 0.49 * t
+    v19 = 3.65 + v19
+    v20 = sin(v19)
+    v20 = 0.057 * v20
+    v20 = 0.06 + v20
+    v21 = cos(v16)
+    v22 = v15 * v21
+    v16 = sin(v16)
+    v23 = v6 * v16
+    v23 = v22 - v23
+    v22 = v15 * v16
+    v24 = v6 * v21
+    v24 = v22 + v24
+    v22 = cos(v18)
+    v25 = v14 * v22
+    v18 = sin(v18)
+    v26 = v24 * v18
+    v26 = v25 - v26
+    v25 = v14 * v18
+    v27 = v24 * v22
+    v27 = v25 + v27
+    v25 = cos(v20)
+    v28 = v26 * v25
+    v20 = sin(v20)
+    v29 = v23 * v20
+    v29 = v28 - v29
+    v28 = v26 * v20
+    v30 = v23 * v25
+    v30 = v28 + v30
+    -- Projection
+    v27 = 1560 - v27
+    v28 = 1560 / v27
+    v31 = v29 * v28
+    v32 = v30 * v28
+    -- Analytic velocity through the projection
+    v33 = 0.46 * spin
+    v1 = v1 * v33
+    v1 = 665 * v1
+    v34 = 0.005 * v1
+    v35 = 2 * v33
+    v5 = cos(v5)
+    v35 = v5 * v35
+    v35 = v4 * v35
+    v4 = 0.008 * v35
+    v4 = v34 + v4
+    v4 = v4 + 0.65
+    v10 = v10 * v4
+    v2 = -1 * v2
+    v33 = v2 * v33
+    v33 = 274 * v33
+    v2 = 0.007 * v33
+    v34 = -0.006 * v1
+    v34 = v2 + v34
+    v34 = v34 + -0.84
+    v12 = -1 * v12
+    v12 = v12 * v34
+    v12 = v10 - v12
+    v12 = v8 * v12
+    v12 = v1 + v12
+    v17 = sin(v17)
+    v17 = -1 * v17
+    v17 = v17 * 0.33
+    v17 = 0.11 * v17
+    v1 = -1 * v18
+    v1 = v1 * v17
+    v10 = v12 * v22
+    v2 = v14 * v1
+    v2 = v10 + v2
+    v34 = v13 * v34
+    v13 = 0.009 * v35
+    v10 = 0.005 * v33
+    v10 = v13 + v10
+    v10 = v10 + 0.4
+    v9 = -1 * v9
+    v9 = v9 * v10
+    v9 = v34 - v9
+    v9 = v8 * v9
+    v9 = v35 + v9
+    v7 = cos(v7)
+    v7 = v7 * 0.29
+    v7 = 0.095 * v7
+    v35 = v21 * v7
+    v34 = v9 * v16
+    v13 = v15 * v35
+    v13 = v34 + v13
+    v10 = v3 * v10
+    v11 = -1 * v11
+    v4 = v11 * v4
+    v4 = v10 - v4
+    v4 = v8 * v4
+    v4 = v33 + v4
+    v33 = -1 * v16
+    v7 = v33 * v7
+    v33 = v4 * v21
+    v8 = v6 * v7
+    v8 = v33 + v8
+    v8 = v13 + v8
+    v17 = v22 * v17
+    v13 = v8 * v18
+    v33 = v24 * v17
+    v33 = v13 + v33
+    v33 = v2 - v33
+    v19 = cos(v19)
+    v19 = v19 * 0.49
+    v19 = 0.057 * v19
+    v2 = -1 * v20
+    v2 = v2 * v19
+    v13 = v33 * v25
+    v10 = v26 * v2
+    v10 = v13 + v10
+    v21 = v9 * v21
+    v7 = v15 * v7
+    v7 = v21 + v7
+    v16 = v4 * v16
+    v35 = v6 * v35
+    v35 = v16 + v35
+    v35 = v7 - v35
+    v19 = v25 * v19
+    v7 = v35 * v20
+    v16 = v23 * v19
+    v16 = v7 + v16
+    v16 = v10 - v16
+    v18 = v12 * v18
+    v17 = v14 * v17
+    v17 = v18 + v17
+    v22 = v8 * v22
+    v1 = v24 * v1
+    v1 = v22 + v1
+    v1 = v17 + v1
+    v1 = 0 - v1
+    v1 = v28 * v1
+    v1 = 0 - v1
+    v27 = v1 / v27
+    v16 = v16 * v28
+    v29 = v29 * v27
+    v29 = v16 + v29
+    v20 = v33 * v20
+    v19 = v26 * v19
+    v19 = v20 + v19
+    v25 = v35 * v25
+    v2 = v23 * v2
+    v2 = v25 + v2
+    v2 = v19 + v2
+    v2 = v2 * v28
+    v27 = v30 * v27
+    v27 = v2 + v27
+    return v31, v32, v29, v27, v28
+end
+
+-- Helix
+fields[7] = function(t, phase, radius, depth, spin)
+    local v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31, v32, v33, v34
+    -- Emitter
+    v1 = cos(phase)
+    v2 = 753 * v1
+    v1 = 8 * v1
+    v3 = 1.6 * t
+    v3 = v1 + v3
+    v1 = sin(v3)
+    v4 = spin * 187
+    v5 = v4 * v1
+    v3 = cos(v3)
+    v6 = spin * 283
+    v7 = v6 * v3
+    -- Spatial displacement
+    v8 = 0.005 * v2
+    v9 = 0.008 * v5
+    v10 = 0.65 * t
+    v9 = v8 + v9
+    v10 = v9 + v10
+    v10 = v10 + 4.38
+    v9 = 0.007 * v7
+    v8 = -0.006 * v2
+    v11 = -0.84 * t
+    v12 = 2 * depth
+    v8 = v9 + v8
+    v11 = v8 + v11
+    v12 = v11 + v12
+    v11 = 0.009 * v5
+    v8 = 0.005 * v7
+    v9 = 0.4 * t
+    v8 = v11 + v8
+    v9 = v8 + v9
+    v9 = v9 + 4.38
+    v8 = 0.58 * depth
+    v8 = 0.42 + v8
+    v8 = 6 * v8
+    v11 = sin(v10)
+    v13 = cos(v12)
+    v14 = v11 - v13
+    v14 = v8 * v14
+    v14 = v2 + v14
+    v12 = sin(v12)
+    v2 = cos(v9)
+    v15 = v12 - v2
+    v15 = v8 * v15
+    v15 = v5 + v15
+    v9 = sin(v9)
+    v10 = cos(v10)
+    v5 = v9 - v10
+    v5 = v8 * v5
+    v5 = v7 + v5
+    -- Camera pitch, yaw and roll
+    v7 = 0.29 * t
+    v7 = 4.38 + v7
+    v16 = sin(v7)
+    v16 = 0.095 * v16
+    v17 = 0.33 * t
+    v17 = 4.38 + v17
+    v18 = cos(v17)
+    v18 = 0.11 * v18
+    v19 = 0.49 * t
+    v19 = 4.38 + v19
+    v20 = sin(v19)
+    v20 = 0.057 * v20
+    v20 = -0.18 + v20
+    v21 = cos(v16)
+    v22 = v15 * v21
+    v16 = sin(v16)
+    v23 = v5 * v16
+    v23 = v22 - v23
+    v22 = v15 * v16
+    v24 = v5 * v21
+    v24 = v22 + v24
+    v22 = cos(v18)
+    v25 = v14 * v22
+    v18 = sin(v18)
+    v26 = v24 * v18
+    v26 = v25 - v26
+    v25 = v14 * v18
+    v27 = v24 * v22
+    v27 = v25 + v27
+    v25 = cos(v20)
+    v28 = v26 * v25
+    v20 = sin(v20)
+    v29 = v23 * v20
+    v29 = v28 - v29
+    v28 = v26 * v20
+    v30 = v23 * v25
+    v30 = v28 + v30
+    -- Projection
+    v27 = 1560 - v27
+    v28 = 1560 / v27
+    v31 = v29 * v28
+    v32 = v30 * v28
+    -- Analytic velocity through the projection
+    v3 = v3 * 1.6
+    v3 = v4 * v3
+    v4 = 0.008 * v3
+    v4 = v4 + 0.65
+    v10 = v10 * v4
+    v1 = -1 * v1
+    v1 = v1 * 1.6
+    v1 = v6 * v1
+    v6 = 0.007 * v1
+    v6 = v6 + -0.84
+    v12 = -1 * v12
+    v12 = v12 * v6
+    v12 = v10 - v12
+    v12 = v8 * v12
+    v17 = sin(v17)
+    v17 = -1 * v17
+    v17 = v17 * 0.33
+    v17 = 0.11 * v17
+    v10 = -1 * v18
+    v10 = v10 * v17
+    v33 = v12 * v22
+    v34 = v14 * v10
+    v34 = v33 + v34
+    v6 = v13 * v6
+    v13 = 0.009 * v3
+    v33 = 0.005 * v1
+    v33 = v13 + v33
+    v33 = v33 + 0.4
+    v9 = -1 * v9
+    v9 = v9 * v33
+    v9 = v6 - v9
+    v9 = v8 * v9
+    v9 = v3 + v9
+    v7 = cos(v7)
+    v7 = v7 * 0.29
+    v7 = 0.095 * v7
+    v3 = v21 * v7
+    v6 = v9 * v16
+    v13 = v15 * v3
+    v13 = v6 + v13
+    v33 = v2 * v33
+    v11 = -1 * v11
+    v4 = v11 * v4
+    v4 = v33 - v4
+    v4 = v8 * v4
+    v4 = v1 + v4
+    v1 = -1 * v16
+    v7 = v1 * v7
+    v1 = v4 * v21
+    v8 = v5 * v7
+    v8 = v1 + v8
+    v8 = v13 + v8
+    v17 = v22 * v17
+    v13 = v8 * v18
+    v1 = v24 * v17
+    v1 = v13 + v1
+    v1 = v34 - v1
+    v19 = cos(v19)
+    v19 = v19 * 0.49
+    v19 = 0.057 * v19
+    v34 = -1 * v20
+    v34 = v34 * v19
+    v13 = v1 * v25
+    v33 = v26 * v34
+    v33 = v13 + v33
+    v21 = v9 * v21
+    v7 = v15 * v7
+    v7 = v21 + v7
+    v16 = v4 * v16
+    v3 = v5 * v3
+    v3 = v16 + v3
+    v3 = v7 - v3
+    v19 = v25 * v19
+    v7 = v3 * v20
+    v16 = v23 * v19
+    v16 = v7 + v16
+    v16 = v33 - v16
+    v18 = v12 * v18
+    v17 = v14 * v17
+    v17 = v18 + v17
+    v22 = v8 * v22
+    v10 = v24 * v10
+    v10 = v22 + v10
+    v10 = v17 + v10
+    v10 = 0 - v10
+    v10 = v28 * v10
+    v10 = 0 - v10
+    v27 = v10 / v27
+    v16 = v16 * v28
+    v29 = v29 * v27
+    v29 = v16 + v29
+    v20 = v1 * v20
+    v19 = v26 * v19
+    v19 = v20 + v19
+    v25 = v3 * v25
+    v34 = v23 * v34
+    v34 = v25 + v34
+    v34 = v19 + v34
+    v34 = v34 * v28
+    v27 = v30 * v27
+    v27 = v34 + v27
+    return v31, v32, v29, v27, v28
+end
+
+-- Horizon
+fields[8] = function(t, phase, radius, depth, spin)
+    local v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31, v32, v33, v34
+    -- Emitter
+    v1 = t * 0.32
+    v1 = v1 * spin
+    v1 = phase + v1
+    v2 = cos(v1)
+    v3 = 826 * v2
+    v4 = 5 * v2
+    v4 = v4 + t
+    v5 = sin(v4)
+    v5 = 81 * v5
+    v6 = 4 * radius
+    v6 = cos(v6)
+    v6 = 42 * v6
+    v5 = 158 + v5
+    v6 = v5 + v6
+    v1 = sin(v1)
+    v5 = 473 * v1
+    -- Spatial displacement
+    v7 = 0.005 * v3
+    v8 = 0.008 * v6
+    v9 = 0.65 * t
+    v8 = v7 + v8
+    v9 = v8 + v9
+    v9 = v9 + 5.11
+    v8 = 0.007 * v5
+    v7 = -0.006 * v3
+    v10 = -0.84 * t
+    v11 = 2 * depth
+    v7 = v8 + v7
+    v10 = v7 + v10
+    v11 = v10 + v11
+    v10 = 0.009 * v6
+    v7 = 0.005 * v5
+    v8 = 0.4 * t
+    v7 = v10 + v7
+    v8 = v7 + v8
+    v8 = v8 + 5.11
+    v7 = 0.58 * depth
+    v7 = 0.42 + v7
+    v7 = 9 * v7
+    v10 = sin(v9)
+    v12 = cos(v11)
+    v13 = v10 - v12
+    v13 = v7 * v13
+    v13 = v3 + v13
+    v11 = sin(v11)
+    v3 = cos(v8)
+    v14 = v11 - v3
+    v14 = v7 * v14
+    v14 = v6 + v14
+    v8 = sin(v8)
+    v9 = cos(v9)
+    v6 = v8 - v9
+    v6 = v7 * v6
+    v6 = v5 + v6
+    -- Camera pitch, yaw and roll
+    v5 = 0.29 * t
+    v5 = 5.11 + v5
+    v15 = sin(v5)
+    v15 = 0.095 * v15
+    v16 = 0.33 * t
+    v16 = 5.11 + v16
+    v17 = cos(v16)
+    v17 = 0.11 * v17
+    v18 = 0.49 * t
+    v18 = 5.11 + v18
+    v19 = sin(v18)
+    v19 = 0.057 * v19
+    v20 = cos(v15)
+    v21 = v14 * v20
+    v15 = sin(v15)
+    v22 = v6 * v15
+    v22 = v21 - v22
+    v21 = v14 * v15
+    v23 = v6 * v20
+    v23 = v21 + v23
+    v21 = cos(v17)
+    v24 = v13 * v21
+    v17 = sin(v17)
+    v25 = v23 * v17
+    v25 = v24 - v25
+    v24 = v13 * v17
+    v26 = v23 * v21
+    v26 = v24 + v26
+    v24 = cos(v19)
+    v27 = v25 * v24
+    v19 = sin(v19)
+    v28 = v22 * v19
+    v28 = v27 - v28
+    v27 = v25 * v19
+    v29 = v22 * v24
+    v29 = v27 + v29
+    -- Projection
+    v26 = 1560 - v26
+    v27 = 1560 / v26
+    v30 = v28 * v27
+    v31 = v29 * v27
+    -- Analytic velocity through the projection
+    v32 = 0.32 * spin
+    v1 = -1 * v1
+    v1 = v1 * v32
+    v33 = 826 * v1
+    v34 = 0.005 * v33
+    v1 = 5 * v1
+    v1 = v1 + 1
+    v4 = cos(v4)
+    v1 = v4 * v1
+    v1 = 81 * v1
+    v4 = 0.008 * v1
+    v4 = v34 + v4
+    v4 = v4 + 0.65
+    v9 = v9 * v4
+    v32 = v2 * v32
+    v32 = 473 * v32
+    v2 = 0.007 * v32
+    v34 = -0.006 * v33
+    v34 = v2 + v34
+    v34 = v34 + -0.84
+    v11 = -1 * v11
+    v11 = v11 * v34
+    v11 = v9 - v11
+    v11 = v7 * v11
+    v11 = v33 + v11
+    v16 = sin(v16)
+    v16 = -1 * v16
+    v16 = v16 * 0.33
+    v16 = 0.11 * v16
+    v33 = -1 * v17
+    v33 = v33 * v16
+    v9 = v11 * v21
+    v2 = v13 * v33
+    v2 = v9 + v2
+    v34 = v12 * v34
+    v12 = 0.009 * v1
+    v9 = 0.005 * v32
+    v9 = v12 + v9
+    v9 = v9 + 0.4
+    v8 = -1 * v8
+    v8 = v8 * v9
+    v8 = v34 - v8
+    v8 = v7 * v8
+    v8 = v1 + v8
+    v5 = cos(v5)
+    v5 = v5 * 0.29
+    v5 = 0.095 * v5
+    v1 = v20 * v5
+    v34 = v8 * v15
+    v12 = v14 * v1
+    v12 = v34 + v12
+    v9 = v3 * v9
+    v10 = -1 * v10
+    v4 = v10 * v4
+    v4 = v9 - v4
+    v4 = v7 * v4
+    v4 = v32 + v4
+    v32 = -1 * v15
+    v5 = v32 * v5
+    v32 = v4 * v20
+    v7 = v6 * v5
+    v7 = v32 + v7
+    v7 = v12 + v7
+    v16 = v21 * v16
+    v12 = v7 * v17
+    v32 = v23 * v16
+    v32 = v12 + v32
+    v32 = v2 - v32
+    v18 = cos(v18)
+    v18 = v18 * 0.49
+    v18 = 0.057 * v18
+    v2 = -1 * v19
+    v2 = v2 * v18
+    v12 = v32 * v24
+    v9 = v25 * v2
+    v9 = v12 + v9
+    v20 = v8 * v20
+    v5 = v14 * v5
+    v5 = v20 + v5
+    v15 = v4 * v15
+    v1 = v6 * v1
+    v1 = v15 + v1
+    v1 = v5 - v1
+    v18 = v24 * v18
+    v5 = v1 * v19
+    v15 = v22 * v18
+    v15 = v5 + v15
+    v15 = v9 - v15
+    v17 = v11 * v17
+    v16 = v13 * v16
+    v16 = v17 + v16
+    v21 = v7 * v21
+    v33 = v23 * v33
+    v33 = v21 + v33
+    v33 = v16 + v33
+    v33 = 0 - v33
+    v33 = v27 * v33
+    v33 = 0 - v33
+    v26 = v33 / v26
+    v15 = v15 * v27
+    v28 = v28 * v26
+    v28 = v15 + v28
+    v19 = v32 * v19
+    v18 = v25 * v18
+    v18 = v19 + v18
+    v24 = v1 * v24
+    v2 = v22 * v2
+    v2 = v24 + v2
+    v2 = v18 + v2
+    v2 = v2 * v27
+    v26 = v29 * v26
+    v26 = v2 + v26
+    return v30, v31, v28, v26, v27
+end
+
+-- Vortex
+fields[9] = function(t, phase, radius, depth, spin)
+    local v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31, v32, v33
+    -- Emitter
+    v1 = 8 * radius
+    v2 = t * 1.12
+    v3 = 3.14159 * spin
+    v3 = v3 * 0.5
+    v2 = v1 + v2
+    v3 = v2 + v3
+    v2 = cos(v3)
+    v1 = 758 * radius
+    v4 = v1 * v2
+    v3 = sin(v3)
+    v5 = 395 * radius
+    v6 = v5 * v3
+    v7 = 5 * radius
+    v7 = sin(v7)
+    v7 = 321 * v7
+    -- Spatial displacement
+    v8 = 0.005 * v4
+    v9 = 0.008 * v6
+    v10 = 0.65 * t
+    v9 = v8 + v9
+    v10 = v9 + v10
+    v10 = v10 + 5.84
+    v9 = 0.007 * v7
+    v8 = -0.006 * v4
+    v11 = -0.84 * t
+    v12 = 2 * depth
+    v8 = v9 + v8
+    v11 = v8 + v11
+    v12 = v11 + v12
+    v11 = 0.009 * v6
+    v8 = 0.005 * v7
+    v9 = 0.4 * t
+    v8 = v11 + v8
+    v9 = v8 + v9
+    v9 = v9 + 5.84
+    v8 = 0.58 * depth
+    v8 = 0.42 + v8
+    v8 = 12 * v8
+    v11 = sin(v10)
+    v13 = cos(v12)
+    v14 = v11 - v13
+    v14 = v8 * v14
+    v14 = v4 + v14
+    v12 = sin(v12)
+    v4 = cos(v9)
+    v15 = v12 - v4
+    v15 = v8 * v15
+    v15 = v6 + v15
+    v9 = sin(v9)
+    v10 = cos(v10)
+    v6 = v9 - v10
+    v6 = v8 * v6
+    v6 = v7 + v6
+    -- Camera pitch, yaw and roll
+    v7 = 0.29 * t
+    v7 = 5.84 + v7
+    v16 = sin(v7)
+    v16 = 0.095 * v16
+    v17 = 0.33 * t
+    v17 = 5.84 + v17
+    v18 = cos(v17)
+    v18 = 0.11 * v18
+    v19 = 0.49 * t
+    v19 = 5.84 + v19
+    v20 = sin(v19)
+    v20 = 0.057 * v20
+    v20 = 0.08 + v20
+    v21 = cos(v16)
+    v22 = v15 * v21
+    v16 = sin(v16)
+    v23 = v6 * v16
+    v23 = v22 - v23
+    v22 = v15 * v16
+    v24 = v6 * v21
+    v24 = v22 + v24
+    v22 = cos(v18)
+    v25 = v14 * v22
+    v18 = sin(v18)
+    v26 = v24 * v18
+    v26 = v25 - v26
+    v25 = v14 * v18
+    v27 = v24 * v22
+    v27 = v25 + v27
+    v25 = cos(v20)
+    v28 = v26 * v25
+    v20 = sin(v20)
+    v29 = v23 * v20
+    v29 = v28 - v29
+    v28 = v26 * v20
+    v30 = v23 * v25
+    v30 = v28 + v30
+    -- Projection
+    v27 = 1560 - v27
+    v28 = 1560 / v27
+    v31 = v29 * v28
+    v32 = v30 * v28
+    -- Analytic velocity through the projection
+    v3 = -1 * v3
+    v3 = v3 * 1.12
+    v3 = v1 * v3
+    v1 = 0.005 * v3
+    v2 = v2 * 1.12
+    v2 = v5 * v2
+    v5 = 0.008 * v2
+    v5 = v1 + v5
+    v5 = v5 + 0.65
+    v10 = v10 * v5
+    v1 = -0.006 * v3
+    v1 = v1 + -0.84
+    v12 = -1 * v12
+    v12 = v12 * v1
+    v12 = v10 - v12
+    v12 = v8 * v12
+    v12 = v3 + v12
+    v17 = sin(v17)
+    v17 = -1 * v17
+    v17 = v17 * 0.33
+    v17 = 0.11 * v17
+    v3 = -1 * v18
+    v3 = v3 * v17
+    v10 = v12 * v22
+    v33 = v14 * v3
+    v33 = v10 + v33
+    v1 = v13 * v1
+    v13 = 0.009 * v2
+    v13 = v13 + 0.4
+    v9 = -1 * v9
+    v9 = v9 * v13
+    v9 = v1 - v9
+    v9 = v8 * v9
+    v9 = v2 + v9
+    v7 = cos(v7)
+    v7 = v7 * 0.29
+    v7 = 0.095 * v7
+    v2 = v21 * v7
+    v1 = v9 * v16
+    v10 = v15 * v2
+    v10 = v1 + v10
+    v13 = v4 * v13
+    v11 = -1 * v11
+    v5 = v11 * v5
+    v5 = v13 - v5
+    v5 = v8 * v5
+    v8 = -1 * v16
+    v7 = v8 * v7
+    v8 = v5 * v21
+    v13 = v6 * v7
+    v13 = v8 + v13
+    v13 = v10 + v13
+    v17 = v22 * v17
+    v10 = v13 * v18
+    v8 = v24 * v17
+    v8 = v10 + v8
+    v8 = v33 - v8
+    v19 = cos(v19)
+    v19 = v19 * 0.49
+    v19 = 0.057 * v19
+    v33 = -1 * v20
+    v33 = v33 * v19
+    v10 = v8 * v25
+    v11 = v26 * v33
+    v11 = v10 + v11
+    v21 = v9 * v21
+    v7 = v15 * v7
+    v7 = v21 + v7
+    v16 = v5 * v16
+    v2 = v6 * v2
+    v2 = v16 + v2
+    v2 = v7 - v2
+    v19 = v25 * v19
+    v7 = v2 * v20
+    v16 = v23 * v19
+    v16 = v7 + v16
+    v16 = v11 - v16
+    v18 = v12 * v18
+    v17 = v14 * v17
+    v17 = v18 + v17
+    v22 = v13 * v22
+    v3 = v24 * v3
+    v3 = v22 + v3
+    v3 = v17 + v3
+    v3 = 0 - v3
+    v3 = v28 * v3
+    v3 = 0 - v3
+    v27 = v3 / v27
+    v16 = v16 * v28
+    v29 = v29 * v27
+    v29 = v16 + v29
+    v20 = v8 * v20
+    v19 = v26 * v19
+    v19 = v20 + v19
+    v25 = v2 * v25
+    v33 = v23 * v33
+    v33 = v25 + v33
+    v33 = v19 + v33
+    v33 = v33 * v28
+    v27 = v30 * v27
+    v27 = v33 + v27
+    return v31, v32, v29, v27, v28
+end
+
+-- Iris
+fields[10] = function(t, phase, radius, depth, spin)
+    local v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31, v32, v33, v34, v35, v36, v37
+    -- Emitter
+    v1 = t * 0.39
+    v1 = v1 * spin
+    v1 = phase + v1
+    v2 = 11 * v1
+    v3 = -2 * t
+    v3 = v2 + v3
+    v2 = sin(v3)
+    v2 = 0.25 * v2
+    v4 = 0.09 * depth
+    v2 = 1 + v2
+    v4 = v2 + v4
+    v2 = cos(v1)
+    v5 = 573 * v4
+    v6 = v5 * v2
+    v7 = sin(v1)
+    v4 = 284 * v4
+    v8 = v4 * v7
+    v1 = 5 * v1
+    v9 = cos(v1)
+    v9 = 126 * v9
+    -- Spatial displacement
+    v10 = 0.005 * v6
+    v11 = 0.008 * v8
+    v12 = 0.65 * t
+    v11 = v10 + v11
+    v12 = v11 + v12
+    v12 = v12 + 6.57
+    v11 = 0.007 * v9
+    v10 = -0.006 * v6
+    v13 = -0.84 * t
+    v14 = 2 * depth
+    v10 = v11 + v10
+    v13 = v10 + v13
+    v14 = v13 + v14
+    v13 = 0.009 * v8
+    v10 = 0.005 * v9
+    v11 = 0.4 * t
+    v10 = v13 + v10
+    v11 = v10 + v11
+    v11 = v11 + 6.57
+    v10 = 0.58 * depth
+    v10 = 0.42 + v10
+    v10 = 4 * v10
+    v13 = sin(v12)
+    v15 = cos(v14)
+    v16 = v13 - v15
+    v16 = v10 * v16
+    v16 = v6 + v16
+    v14 = sin(v14)
+    v6 = cos(v11)
+    v17 = v14 - v6
+    v17 = v10 * v17
+    v17 = v8 + v17
+    v11 = sin(v11)
+    v12 = cos(v12)
+    v8 = v11 - v12
+    v8 = v10 * v8
+    v8 = v9 + v8
+    -- Camera pitch, yaw and roll
+    v9 = 0.29 * t
+    v9 = 6.57 + v9
+    v18 = sin(v9)
+    v18 = 0.095 * v18
+    v19 = 0.33 * t
+    v19 = 6.57 + v19
+    v20 = cos(v19)
+    v20 = 0.11 * v20
+    v21 = 0.49 * t
+    v21 = 6.57 + v21
+    v22 = sin(v21)
+    v22 = 0.057 * v22
+    v23 = cos(v18)
+    v24 = v17 * v23
+    v18 = sin(v18)
+    v25 = v8 * v18
+    v25 = v24 - v25
+    v24 = v17 * v18
+    v26 = v8 * v23
+    v26 = v24 + v26
+    v24 = cos(v20)
+    v27 = v16 * v24
+    v20 = sin(v20)
+    v28 = v26 * v20
+    v28 = v27 - v28
+    v27 = v16 * v20
+    v29 = v26 * v24
+    v29 = v27 + v29
+    v27 = cos(v22)
+    v30 = v28 * v27
+    v22 = sin(v22)
+    v31 = v25 * v22
+    v31 = v30 - v31
+    v30 = v28 * v22
+    v32 = v25 * v27
+    v32 = v30 + v32
+    -- Projection
+    v29 = 1560 - v29
+    v30 = 1560 / v29
+    v33 = v31 * v30
+    v34 = v32 * v30
+    -- Analytic velocity through the projection
+    v35 = 0.39 * spin
+    v36 = 11 * v35
+    v36 = v36 + -2
+    v3 = cos(v3)
+    v36 = v3 * v36
+    v36 = 0.25 * v36
+    v3 = 573 * v36
+    v37 = -1 * v7
+    v37 = v37 * v35
+    v3 = v3 * v2
+    v37 = v5 * v37
+    v37 = v3 + v37
+    v3 = 0.005 * v37
+    v36 = 284 * v36
+    v2 = v2 * v35
+    v7 = v36 * v7
+    v2 = v4 * v2
+    v2 = v7 + v2
+    v7 = 0.008 * v2
+    v7 = v3 + v7
+    v7 = v7 + 0.65
+    v12 = v12 * v7
+    v35 = 5 * v35
+    v1 = sin(v1)
+    v1 = -1 * v1
+    v35 = v1 * v35
+    v35 = 126 * v35
+    v1 = 0.007 * v35
+    v3 = -0.006 * v37
+    v3 = v1 + v3
+    v3 = v3 + -0.84
+    v14 = -1 * v14
+    v14 = v14 * v3
+    v14 = v12 - v14
+    v14 = v10 * v14
+    v14 = v37 + v14
+    v19 = sin(v19)
+    v19 = -1 * v19
+    v19 = v19 * 0.33
+    v19 = 0.11 * v19
+    v37 = -1 * v20
+    v37 = v37 * v19
+    v12 = v14 * v24
+    v1 = v16 * v37
+    v1 = v12 + v1
+    v3 = v15 * v3
+    v15 = 0.009 * v2
+    v12 = 0.005 * v35
+    v12 = v15 + v12
+    v12 = v12 + 0.4
+    v11 = -1 * v11
+    v11 = v11 * v12
+    v11 = v3 - v11
+    v11 = v10 * v11
+    v11 = v2 + v11
+    v9 = cos(v9)
+    v9 = v9 * 0.29
+    v9 = 0.095 * v9
+    v2 = v23 * v9
+    v3 = v11 * v18
+    v15 = v17 * v2
+    v15 = v3 + v15
+    v12 = v6 * v12
+    v13 = -1 * v13
+    v7 = v13 * v7
+    v7 = v12 - v7
+    v7 = v10 * v7
+    v7 = v35 + v7
+    v35 = -1 * v18
+    v9 = v35 * v9
+    v35 = v7 * v23
+    v10 = v8 * v9
+    v10 = v35 + v10
+    v10 = v15 + v10
+    v19 = v24 * v19
+    v15 = v10 * v20
+    v35 = v26 * v19
+    v35 = v15 + v35
+    v35 = v1 - v35
+    v21 = cos(v21)
+    v21 = v21 * 0.49
+    v21 = 0.057 * v21
+    v1 = -1 * v22
+    v1 = v1 * v21
+    v15 = v35 * v27
+    v12 = v28 * v1
+    v12 = v15 + v12
+    v23 = v11 * v23
+    v9 = v17 * v9
+    v9 = v23 + v9
+    v18 = v7 * v18
+    v2 = v8 * v2
+    v2 = v18 + v2
+    v2 = v9 - v2
+    v21 = v27 * v21
+    v9 = v2 * v22
+    v18 = v25 * v21
+    v18 = v9 + v18
+    v18 = v12 - v18
+    v20 = v14 * v20
+    v19 = v16 * v19
+    v19 = v20 + v19
+    v24 = v10 * v24
+    v37 = v26 * v37
+    v37 = v24 + v37
+    v37 = v19 + v37
+    v37 = 0 - v37
+    v37 = v30 * v37
+    v37 = 0 - v37
+    v29 = v37 / v29
+    v18 = v18 * v30
+    v31 = v31 * v29
+    v31 = v18 + v31
+    v22 = v35 * v22
+    v21 = v28 * v21
+    v21 = v22 + v21
+    v27 = v2 * v27
+    v1 = v25 * v1
+    v1 = v27 + v1
+    v1 = v21 + v1
+    v1 = v1 * v30
+    v29 = v32 * v29
+    v29 = v1 + v29
+    return v33, v34, v31, v29, v30
+end
+
+-- Trefoil
+fields[11] = function(t, phase, radius, depth, spin)
+    local v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31, v32, v33, v34, v35
+    -- Emitter
+    v1 = t * 0.49
+    v1 = v1 * spin
+    v1 = phase + v1
+    v2 = sin(v1)
+    v3 = 2 * v1
+    v4 = sin(v3)
+    v5 = 2 * v4
+    v5 = v2 + v5
+    v5 = 225 * v5
+    v6 = cos(v1)
+    v3 = cos(v3)
+    v7 = -2 * v3
+    v7 = v6 + v7
+    v7 = 113 * v7
+    v1 = 3 * v1
+    v8 = sin(v1)
+    v8 = -285 * v8
+    -- Spatial displacement
+    v9 = 0.005 * v5
+    v10 = 0.008 * v7
+    v11 = 0.65 * t
+    v10 = v9 + v10
+    v11 = v10 + v11
+    v11 = v11 + 7.3
+    v10 = 0.007 * v8
+    v9 = -0.006 * v5
+    v12 = -0.84 * t
+    v13 = 2 * depth
+    v9 = v10 + v9
+    v12 = v9 + v12
+    v13 = v12 + v13
+    v12 = 0.009 * v7
+    v9 = 0.005 * v8
+    v10 = 0.4 * t
+    v9 = v12 + v9
+    v10 = v9 + v10
+    v10 = v10 + 7.3
+    v9 = 0.58 * depth
+    v9 = 0.42 + v9
+    v9 = 6 * v9
+    v12 = sin(v11)
+    v14 = cos(v13)
+    v15 = v12 - v14
+    v15 = v9 * v15
+    v15 = v5 + v15
+    v13 = sin(v13)
+    v5 = cos(v10)
+    v16 = v13 - v5
+    v16 = v9 * v16
+    v16 = v7 + v16
+    v10 = sin(v10)
+    v11 = cos(v11)
+    v7 = v10 - v11
+    v7 = v9 * v7
+    v7 = v8 + v7
+    -- Camera pitch, yaw and roll
+    v8 = 0.29 * t
+    v8 = 7.3 + v8
+    v17 = sin(v8)
+    v17 = 0.095 * v17
+    v18 = 0.33 * t
+    v18 = 7.3 + v18
+    v19 = cos(v18)
+    v19 = 0.11 * v19
+    v20 = 0.49 * t
+    v20 = 7.3 + v20
+    v21 = sin(v20)
+    v21 = 0.057 * v21
+    v21 = -0.14 + v21
+    v22 = cos(v17)
+    v23 = v16 * v22
+    v17 = sin(v17)
+    v24 = v7 * v17
+    v24 = v23 - v24
+    v23 = v16 * v17
+    v25 = v7 * v22
+    v25 = v23 + v25
+    v23 = cos(v19)
+    v26 = v15 * v23
+    v19 = sin(v19)
+    v27 = v25 * v19
+    v27 = v26 - v27
+    v26 = v15 * v19
+    v28 = v25 * v23
+    v28 = v26 + v28
+    v26 = cos(v21)
+    v29 = v27 * v26
+    v21 = sin(v21)
+    v30 = v24 * v21
+    v30 = v29 - v30
+    v29 = v27 * v21
+    v31 = v24 * v26
+    v31 = v29 + v31
+    -- Projection
+    v28 = 1560 - v28
+    v29 = 1560 / v28
+    v32 = v30 * v29
+    v33 = v31 * v29
+    -- Analytic velocity through the projection
+    v34 = 0.49 * spin
+    v6 = v6 * v34
+    v35 = 2 * v34
+    v3 = v3 * v35
+    v3 = 2 * v3
+    v3 = v6 + v3
+    v3 = 225 * v3
+    v6 = 0.005 * v3
+    v2 = -1 * v2
+    v2 = v2 * v34
+    v4 = -1 * v4
+    v35 = v4 * v35
+    v35 = -2 * v35
+    v35 = v2 + v35
+    v35 = 113 * v35
+    v2 = 0.008 * v35
+    v2 = v6 + v2
+    v2 = v2 + 0.65
+    v11 = v11 * v2
+    v34 = 3 * v34
+    v1 = cos(v1)
+    v34 = v1 * v34
+    v34 = -285 * v34
+    v1 = 0.007 * v34
+    v6 = -0.006 * v3
+    v6 = v1 + v6
+    v6 = v6 + -0.84
+    v13 = -1 * v13
+    v13 = v13 * v6
+    v13 = v11 - v13
+    v13 = v9 * v13
+    v13 = v3 + v13
+    v18 = sin(v18)
+    v18 = -1 * v18
+    v18 = v18 * 0.33
+    v18 = 0.11 * v18
+    v3 = -1 * v19
+    v3 = v3 * v18
+    v11 = v13 * v23
+    v1 = v15 * v3
+    v1 = v11 + v1
+    v6 = v14 * v6
+    v14 = 0.009 * v35
+    v11 = 0.005 * v34
+    v11 = v14 + v11
+    v11 = v11 + 0.4
+    v10 = -1 * v10
+    v10 = v10 * v11
+    v10 = v6 - v10
+    v10 = v9 * v10
+    v10 = v35 + v10
+    v8 = cos(v8)
+    v8 = v8 * 0.29
+    v8 = 0.095 * v8
+    v35 = v22 * v8
+    v6 = v10 * v17
+    v14 = v16 * v35
+    v14 = v6 + v14
+    v11 = v5 * v11
+    v12 = -1 * v12
+    v2 = v12 * v2
+    v2 = v11 - v2
+    v2 = v9 * v2
+    v2 = v34 + v2
+    v34 = -1 * v17
+    v8 = v34 * v8
+    v34 = v2 * v22
+    v9 = v7 * v8
+    v9 = v34 + v9
+    v9 = v14 + v9
+    v18 = v23 * v18
+    v14 = v9 * v19
+    v34 = v25 * v18
+    v34 = v14 + v34
+    v34 = v1 - v34
+    v20 = cos(v20)
+    v20 = v20 * 0.49
+    v20 = 0.057 * v20
+    v1 = -1 * v21
+    v1 = v1 * v20
+    v14 = v34 * v26
+    v11 = v27 * v1
+    v11 = v14 + v11
+    v22 = v10 * v22
+    v8 = v16 * v8
+    v8 = v22 + v8
+    v17 = v2 * v17
+    v35 = v7 * v35
+    v35 = v17 + v35
+    v35 = v8 - v35
+    v20 = v26 * v20
+    v8 = v35 * v21
+    v17 = v24 * v20
+    v17 = v8 + v17
+    v17 = v11 - v17
+    v19 = v13 * v19
+    v18 = v15 * v18
+    v18 = v19 + v18
+    v23 = v9 * v23
+    v3 = v25 * v3
+    v3 = v23 + v3
+    v3 = v18 + v3
+    v3 = 0 - v3
+    v3 = v29 * v3
+    v3 = 0 - v3
+    v28 = v3 / v28
+    v17 = v17 * v29
+    v30 = v30 * v28
+    v30 = v17 + v30
+    v21 = v34 * v21
+    v20 = v27 * v20
+    v20 = v21 + v20
+    v26 = v35 * v26
+    v1 = v24 * v1
+    v1 = v26 + v1
+    v1 = v20 + v1
+    v1 = v1 * v29
+    v28 = v31 * v28
+    v28 = v1 + v28
+    return v32, v33, v30, v28, v29
+end
+
+-- Ribbon
+fields[12] = function(t, phase, radius, depth, spin)
+    local v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31, v32, v33, v34, v35, v36, v37, v38, v39
+    -- Emitter
+    v1 = t * 0.48
+    v1 = v1 * spin
+    v1 = phase + v1
+    v2 = cos(v1)
+    v3 = 728 * v2
+    v4 = 3 * v1
+    v5 = 0.8 * t
+    v5 = v4 + v5
+    v4 = sin(v5)
+    v4 = 222 * v4
+    v6 = v4 * v2
+    v7 = sin(v1)
+    v1 = 2 * v1
+    v8 = sin(v1)
+    v9 = 347 * v7
+    v10 = v9 * v8
+    -- Spatial displacement
+    v11 = 0.005 * v3
+    v12 = 0.008 * v6
+    v13 = 0.65 * t
+    v12 = v11 + v12
+    v13 = v12 + v13
+    v13 = v13 + 8.03
+    v12 = 0.007 * v10
+    v11 = -0.006 * v3
+    v14 = -0.84 * t
+    v15 = 2 * depth
+    v11 = v12 + v11
+    v14 = v11 + v14
+    v15 = v14 + v15
+    v14 = 0.009 * v6
+    v11 = 0.005 * v10
+    v12 = 0.4 * t
+    v11 = v14 + v11
+    v12 = v11 + v12
+    v12 = v12 + 8.03
+    v11 = 0.58 * depth
+    v11 = 0.42 + v11
+    v11 = 11 * v11
+    v14 = sin(v13)
+    v16 = cos(v15)
+    v17 = v14 - v16
+    v17 = v11 * v17
+    v17 = v3 + v17
+    v15 = sin(v15)
+    v3 = cos(v12)
+    v18 = v15 - v3
+    v18 = v11 * v18
+    v18 = v6 + v18
+    v12 = sin(v12)
+    v13 = cos(v13)
+    v6 = v12 - v13
+    v6 = v11 * v6
+    v6 = v10 + v6
+    -- Camera pitch, yaw and roll
+    v10 = 0.29 * t
+    v10 = 8.03 + v10
+    v19 = sin(v10)
+    v19 = 0.095 * v19
+    v20 = 0.33 * t
+    v20 = 8.03 + v20
+    v21 = cos(v20)
+    v21 = 0.11 * v21
+    v22 = 0.49 * t
+    v22 = 8.03 + v22
+    v23 = sin(v22)
+    v23 = 0.057 * v23
+    v23 = 0.12 + v23
+    v24 = cos(v19)
+    v25 = v18 * v24
+    v19 = sin(v19)
+    v26 = v6 * v19
+    v26 = v25 - v26
+    v25 = v18 * v19
+    v27 = v6 * v24
+    v27 = v25 + v27
+    v25 = cos(v21)
+    v28 = v17 * v25
+    v21 = sin(v21)
+    v29 = v27 * v21
+    v29 = v28 - v29
+    v28 = v17 * v21
+    v30 = v27 * v25
+    v30 = v28 + v30
+    v28 = cos(v23)
+    v31 = v29 * v28
+    v23 = sin(v23)
+    v32 = v26 * v23
+    v32 = v31 - v32
+    v31 = v29 * v23
+    v33 = v26 * v28
+    v33 = v31 + v33
+    -- Projection
+    v30 = 1560 - v30
+    v31 = 1560 / v30
+    v34 = v32 * v31
+    v35 = v33 * v31
+    -- Analytic velocity through the projection
+    v36 = 0.48 * spin
+    v7 = -1 * v7
+    v7 = v7 * v36
+    v37 = 728 * v7
+    v38 = 0.005 * v37
+    v39 = 3 * v36
+    v39 = v39 + 0.8
+    v5 = cos(v5)
+    v39 = v5 * v39
+    v39 = 222 * v39
+    v39 = v39 * v2
+    v7 = v4 * v7
+    v7 = v39 + v7
+    v39 = 0.008 * v7
+    v39 = v38 + v39
+    v39 = v39 + 0.65
+    v13 = v13 * v39
+    v2 = v2 * v36
+    v2 = 347 * v2
+    v36 = 2 * v36
+    v1 = cos(v1)
+    v36 = v1 * v36
+    v8 = v2 * v8
+    v36 = v9 * v36
+    v36 = v8 + v36
+    v8 = 0.007 * v36
+    v9 = -0.006 * v37
+    v9 = v8 + v9
+    v9 = v9 + -0.84
+    v15 = -1 * v15
+    v15 = v15 * v9
+    v15 = v13 - v15
+    v15 = v11 * v15
+    v15 = v37 + v15
+    v20 = sin(v20)
+    v20 = -1 * v20
+    v20 = v20 * 0.33
+    v20 = 0.11 * v20
+    v37 = -1 * v21
+    v37 = v37 * v20
+    v13 = v15 * v25
+    v8 = v17 * v37
+    v8 = v13 + v8
+    v9 = v16 * v9
+    v16 = 0.009 * v7
+    v13 = 0.005 * v36
+    v13 = v16 + v13
+    v13 = v13 + 0.4
+    v12 = -1 * v12
+    v12 = v12 * v13
+    v12 = v9 - v12
+    v12 = v11 * v12
+    v12 = v7 + v12
+    v10 = cos(v10)
+    v10 = v10 * 0.29
+    v10 = 0.095 * v10
+    v7 = v24 * v10
+    v9 = v12 * v19
+    v16 = v18 * v7
+    v16 = v9 + v16
+    v13 = v3 * v13
+    v14 = -1 * v14
+    v39 = v14 * v39
+    v39 = v13 - v39
+    v39 = v11 * v39
+    v39 = v36 + v39
+    v36 = -1 * v19
+    v10 = v36 * v10
+    v36 = v39 * v24
+    v11 = v6 * v10
+    v11 = v36 + v11
+    v11 = v16 + v11
+    v20 = v25 * v20
+    v16 = v11 * v21
+    v36 = v27 * v20
+    v36 = v16 + v36
+    v36 = v8 - v36
+    v22 = cos(v22)
+    v22 = v22 * 0.49
+    v22 = 0.057 * v22
+    v8 = -1 * v23
+    v8 = v8 * v22
+    v16 = v36 * v28
+    v13 = v29 * v8
+    v13 = v16 + v13
+    v24 = v12 * v24
+    v10 = v18 * v10
+    v10 = v24 + v10
+    v19 = v39 * v19
+    v7 = v6 * v7
+    v7 = v19 + v7
+    v7 = v10 - v7
+    v22 = v28 * v22
+    v10 = v7 * v23
+    v19 = v26 * v22
+    v19 = v10 + v19
+    v19 = v13 - v19
+    v21 = v15 * v21
+    v20 = v17 * v20
+    v20 = v21 + v20
+    v25 = v11 * v25
+    v37 = v27 * v37
+    v37 = v25 + v37
+    v37 = v20 + v37
+    v37 = 0 - v37
+    v37 = v31 * v37
+    v37 = 0 - v37
+    v30 = v37 / v30
+    v19 = v19 * v31
+    v32 = v32 * v30
+    v32 = v19 + v32
+    v23 = v36 * v23
+    v22 = v29 * v22
+    v22 = v23 + v22
+    v28 = v7 * v28
+    v8 = v26 * v8
+    v8 = v28 + v8
+    v8 = v22 + v8
+    v8 = v8 * v31
+    v30 = v33 * v30
+    v30 = v8 + v30
+    return v34, v35, v32, v30, v31
+end
+
+-- Glass
+fields[13] = function(t, phase, radius, depth, spin)
+    local v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31, v32, v33, v34
+    -- Emitter
+    v1 = t * 0.25
+    v1 = v1 * spin
+    v1 = phase + v1
+    v2 = cos(v1)
+    v3 = 0.67 + radius
+    v4 = 512 * v2
+    v4 = v4 * v3
+    v1 = sin(v1)
+    v5 = sin(phase)
+    v6 = 297 * v1
+    v6 = v6 * v5
+    v7 = cos(phase)
+    v7 = 337 * v7
+    v8 = v7 * v1
+    -- Spatial displacement
+    v9 = 0.005 * v4
+    v10 = 0.008 * v6
+    v11 = 0.65 * t
+    v10 = v9 + v10
+    v11 = v10 + v11
+    v11 = v11 + 8.76
+    v10 = 0.007 * v8
+    v9 = -0.006 * v4
+    v12 = -0.84 * t
+    v13 = 2 * depth
+    v9 = v10 + v9
+    v12 = v9 + v12
+    v13 = v12 + v13
+    v12 = 0.009 * v6
+    v9 = 0.005 * v8
+    v10 = 0.4 * t
+    v9 = v12 + v9
+    v10 = v9 + v10
+    v10 = v10 + 8.76
+    v9 = 0.58 * depth
+    v9 = 0.42 + v9
+    v9 = 3 * v9
+    v12 = sin(v11)
+    v14 = cos(v13)
+    v15 = v12 - v14
+    v15 = v9 * v15
+    v15 = v4 + v15
+    v13 = sin(v13)
+    v4 = cos(v10)
+    v16 = v13 - v4
+    v16 = v9 * v16
+    v16 = v6 + v16
+    v10 = sin(v10)
+    v11 = cos(v11)
+    v6 = v10 - v11
+    v6 = v9 * v6
+    v6 = v8 + v6
+    -- Camera pitch, yaw and roll
+    v8 = 0.29 * t
+    v8 = 8.76 + v8
+    v17 = sin(v8)
+    v17 = 0.095 * v17
+    v18 = 0.33 * t
+    v18 = 8.76 + v18
+    v19 = cos(v18)
+    v19 = 0.11 * v19
+    v20 = 0.49 * t
+    v20 = 8.76 + v20
+    v21 = sin(v20)
+    v21 = 0.057 * v21
+    v21 = -0.15 + v21
+    v22 = cos(v17)
+    v23 = v16 * v22
+    v17 = sin(v17)
+    v24 = v6 * v17
+    v24 = v23 - v24
+    v23 = v16 * v17
+    v25 = v6 * v22
+    v25 = v23 + v25
+    v23 = cos(v19)
+    v26 = v15 * v23
+    v19 = sin(v19)
+    v27 = v25 * v19
+    v27 = v26 - v27
+    v26 = v15 * v19
+    v28 = v25 * v23
+    v28 = v26 + v28
+    v26 = cos(v21)
+    v29 = v27 * v26
+    v21 = sin(v21)
+    v30 = v24 * v21
+    v30 = v29 - v30
+    v29 = v27 * v21
+    v31 = v24 * v26
+    v31 = v29 + v31
+    -- Projection
+    v28 = 1560 - v28
+    v29 = 1560 / v28
+    v32 = v30 * v29
+    v33 = v31 * v29
+    -- Analytic velocity through the projection
+    v34 = 0.25 * spin
+    v1 = -1 * v1
+    v1 = v1 * v34
+    v1 = 512 * v1
+    v3 = v1 * v3
+    v1 = 0.005 * v3
+    v34 = v2 * v34
+    v2 = 297 * v34
+    v5 = v2 * v5
+    v2 = 0.008 * v5
+    v2 = v1 + v2
+    v2 = v2 + 0.65
+    v11 = v11 * v2
+    v34 = v7 * v34
+    v7 = 0.007 * v34
+    v1 = -0.006 * v3
+    v1 = v7 + v1
+    v1 = v1 + -0.84
+    v13 = -1 * v13
+    v13 = v13 * v1
+    v13 = v11 - v13
+    v13 = v9 * v13
+    v13 = v3 + v13
+    v18 = sin(v18)
+    v18 = -1 * v18
+    v18 = v18 * 0.33
+    v18 = 0.11 * v18
+    v3 = -1 * v19
+    v3 = v3 * v18
+    v11 = v13 * v23
+    v7 = v15 * v3
+    v7 = v11 + v7
+    v1 = v14 * v1
+    v14 = 0.009 * v5
+    v11 = 0.005 * v34
+    v11 = v14 + v11
+    v11 = v11 + 0.4
+    v10 = -1 * v10
+    v10 = v10 * v11
+    v10 = v1 - v10
+    v10 = v9 * v10
+    v10 = v5 + v10
+    v8 = cos(v8)
+    v8 = v8 * 0.29
+    v8 = 0.095 * v8
+    v5 = v22 * v8
+    v1 = v10 * v17
+    v14 = v16 * v5
+    v14 = v1 + v14
+    v11 = v4 * v11
+    v12 = -1 * v12
+    v2 = v12 * v2
+    v2 = v11 - v2
+    v2 = v9 * v2
+    v2 = v34 + v2
+    v34 = -1 * v17
+    v8 = v34 * v8
+    v34 = v2 * v22
+    v9 = v6 * v8
+    v9 = v34 + v9
+    v9 = v14 + v9
+    v18 = v23 * v18
+    v14 = v9 * v19
+    v34 = v25 * v18
+    v34 = v14 + v34
+    v34 = v7 - v34
+    v20 = cos(v20)
+    v20 = v20 * 0.49
+    v20 = 0.057 * v20
+    v7 = -1 * v21
+    v7 = v7 * v20
+    v14 = v34 * v26
+    v11 = v27 * v7
+    v11 = v14 + v11
+    v22 = v10 * v22
+    v8 = v16 * v8
+    v8 = v22 + v8
+    v17 = v2 * v17
+    v5 = v6 * v5
+    v5 = v17 + v5
+    v5 = v8 - v5
+    v20 = v26 * v20
+    v8 = v5 * v21
+    v17 = v24 * v20
+    v17 = v8 + v17
+    v17 = v11 - v17
+    v19 = v13 * v19
+    v18 = v15 * v18
+    v18 = v19 + v18
+    v23 = v9 * v23
+    v3 = v25 * v3
+    v3 = v23 + v3
+    v3 = v18 + v3
+    v3 = 0 - v3
+    v3 = v29 * v3
+    v3 = 0 - v3
+    v28 = v3 / v28
+    v17 = v17 * v29
+    v30 = v30 * v28
+    v30 = v17 + v30
+    v21 = v34 * v21
+    v20 = v27 * v20
+    v20 = v21 + v20
+    v26 = v5 * v26
+    v7 = v24 * v7
+    v7 = v26 + v7
+    v7 = v20 + v7
+    v7 = v7 * v29
+    v28 = v31 * v28
+    v28 = v7 + v28
+    return v32, v33, v30, v28, v29
+end
+
+-- Rose
+fields[14] = function(t, phase, radius, depth, spin)
+    local v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31, v32, v33, v34, v35, v36, v37, v38
+    -- Emitter
+    v1 = t * 0.33
+    v1 = v1 * spin
+    v1 = phase + v1
+    v2 = 5 * v1
+    v3 = v2 + t
+    v4 = cos(v3)
+    v4 = 0.47 * v4
+    v4 = 0.52 + v4
+    v5 = cos(v1)
+    v6 = 686 * v4
+    v7 = v6 * v5
+    v1 = sin(v1)
+    v4 = 328 * v4
+    v8 = v4 * v1
+    v9 = sin(v2)
+    v9 = 160 * v9
+    -- Spatial displacement
+    v10 = 0.005 * v7
+    v11 = 0.008 * v8
+    v12 = 0.65 * t
+    v11 = v10 + v11
+    v12 = v11 + v12
+    v12 = v12 + 9.49
+    v11 = 0.007 * v9
+    v10 = -0.006 * v7
+    v13 = -0.84 * t
+    v14 = 2 * depth
+    v10 = v11 + v10
+    v13 = v10 + v13
+    v14 = v13 + v14
+    v13 = 0.009 * v8
+    v10 = 0.005 * v9
+    v11 = 0.4 * t
+    v10 = v13 + v10
+    v11 = v10 + v11
+    v11 = v11 + 9.49
+    v10 = 0.58 * depth
+    v10 = 0.42 + v10
+    v10 = 2 * v10
+    v13 = sin(v12)
+    v15 = cos(v14)
+    v16 = v13 - v15
+    v16 = v10 * v16
+    v16 = v7 + v16
+    v14 = sin(v14)
+    v7 = cos(v11)
+    v17 = v14 - v7
+    v17 = v10 * v17
+    v17 = v8 + v17
+    v11 = sin(v11)
+    v12 = cos(v12)
+    v8 = v11 - v12
+    v8 = v10 * v8
+    v8 = v9 + v8
+    -- Camera pitch, yaw and roll
+    v9 = 0.29 * t
+    v9 = 9.49 + v9
+    v18 = sin(v9)
+    v18 = 0.095 * v18
+    v19 = 0.33 * t
+    v19 = 9.49 + v19
+    v20 = cos(v19)
+    v20 = 0.11 * v20
+    v21 = 0.49 * t
+    v21 = 9.49 + v21
+    v22 = sin(v21)
+    v22 = 0.057 * v22
+    v22 = 0.04 + v22
+    v23 = cos(v18)
+    v24 = v17 * v23
+    v18 = sin(v18)
+    v25 = v8 * v18
+    v25 = v24 - v25
+    v24 = v17 * v18
+    v26 = v8 * v23
+    v26 = v24 + v26
+    v24 = cos(v20)
+    v27 = v16 * v24
+    v20 = sin(v20)
+    v28 = v26 * v20
+    v28 = v27 - v28
+    v27 = v16 * v20
+    v29 = v26 * v24
+    v29 = v27 + v29
+    v27 = cos(v22)
+    v30 = v28 * v27
+    v22 = sin(v22)
+    v31 = v25 * v22
+    v31 = v30 - v31
+    v30 = v28 * v22
+    v32 = v25 * v27
+    v32 = v30 + v32
+    -- Projection
+    v29 = 1560 - v29
+    v30 = 1560 / v29
+    v33 = v31 * v30
+    v34 = v32 * v30
+    -- Analytic velocity through the projection
+    v35 = 0.33 * spin
+    v36 = 5 * v35
+    v37 = v36 + 1
+    v3 = sin(v3)
+    v3 = -1 * v3
+    v37 = v3 * v37
+    v37 = 0.47 * v37
+    v3 = 686 * v37
+    v38 = -1 * v1
+    v38 = v38 * v35
+    v3 = v3 * v5
+    v38 = v6 * v38
+    v38 = v3 + v38
+    v3 = 0.005 * v38
+    v37 = 328 * v37
+    v35 = v5 * v35
+    v1 = v37 * v1
+    v35 = v4 * v35
+    v35 = v1 + v35
+    v1 = 0.008 * v35
+    v1 = v3 + v1
+    v1 = v1 + 0.65
+    v12 = v12 * v1
+    v2 = cos(v2)
+    v36 = v2 * v36
+    v36 = 160 * v36
+    v2 = 0.007 * v36
+    v3 = -0.006 * v38
+    v3 = v2 + v3
+    v3 = v3 + -0.84
+    v14 = -1 * v14
+    v14 = v14 * v3
+    v14 = v12 - v14
+    v14 = v10 * v14
+    v14 = v38 + v14
+    v19 = sin(v19)
+    v19 = -1 * v19
+    v19 = v19 * 0.33
+    v19 = 0.11 * v19
+    v38 = -1 * v20
+    v38 = v38 * v19
+    v12 = v14 * v24
+    v2 = v16 * v38
+    v2 = v12 + v2
+    v3 = v15 * v3
+    v15 = 0.009 * v35
+    v12 = 0.005 * v36
+    v12 = v15 + v12
+    v12 = v12 + 0.4
+    v11 = -1 * v11
+    v11 = v11 * v12
+    v11 = v3 - v11
+    v11 = v10 * v11
+    v11 = v35 + v11
+    v9 = cos(v9)
+    v9 = v9 * 0.29
+    v9 = 0.095 * v9
+    v35 = v23 * v9
+    v3 = v11 * v18
+    v15 = v17 * v35
+    v15 = v3 + v15
+    v12 = v7 * v12
+    v13 = -1 * v13
+    v1 = v13 * v1
+    v1 = v12 - v1
+    v1 = v10 * v1
+    v1 = v36 + v1
+    v36 = -1 * v18
+    v9 = v36 * v9
+    v36 = v1 * v23
+    v10 = v8 * v9
+    v10 = v36 + v10
+    v10 = v15 + v10
+    v19 = v24 * v19
+    v15 = v10 * v20
+    v36 = v26 * v19
+    v36 = v15 + v36
+    v36 = v2 - v36
+    v21 = cos(v21)
+    v21 = v21 * 0.49
+    v21 = 0.057 * v21
+    v2 = -1 * v22
+    v2 = v2 * v21
+    v15 = v36 * v27
+    v12 = v28 * v2
+    v12 = v15 + v12
+    v23 = v11 * v23
+    v9 = v17 * v9
+    v9 = v23 + v9
+    v18 = v1 * v18
+    v35 = v8 * v35
+    v35 = v18 + v35
+    v35 = v9 - v35
+    v21 = v27 * v21
+    v9 = v35 * v22
+    v18 = v25 * v21
+    v18 = v9 + v18
+    v18 = v12 - v18
+    v20 = v14 * v20
+    v19 = v16 * v19
+    v19 = v20 + v19
+    v24 = v10 * v24
+    v38 = v26 * v38
+    v38 = v24 + v38
+    v38 = v19 + v38
+    v38 = 0 - v38
+    v38 = v30 * v38
+    v38 = 0 - v38
+    v29 = v38 / v29
+    v18 = v18 * v30
+    v31 = v31 * v29
+    v31 = v18 + v31
+    v22 = v36 * v22
+    v21 = v28 * v21
+    v21 = v22 + v21
+    v27 = v35 * v27
+    v2 = v25 * v2
+    v2 = v27 + v2
+    v2 = v21 + v2
+    v2 = v2 * v30
+    v29 = v32 * v29
+    v29 = v2 + v29
+    return v33, v34, v31, v29, v30
+end
+
+-- Hyperdrive
+fields[15] = function(t, phase, radius, depth, spin)
+    local v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31, v32, v33, v34
+    -- Emitter
+    v1 = 1.86 * t
+    v1 = phase + v1
+    v2 = cos(v1)
+    v2 = -0.54 * v2
+    v2 = 0.66 + v2
+    v3 = 6.7 * phase
+    v4 = cos(v3)
+    v4 = 685 * v4
+    v5 = v4 * v2
+    v3 = sin(v3)
+    v3 = 370 * v3
+    v6 = v3 * v2
+    v2 = 412 * v2
+    -- Spatial displacement
+    v7 = 0.005 * v5
+    v8 = 0.008 * v6
+    v9 = 0.65 * t
+    v8 = v7 + v8
+    v9 = v8 + v9
+    v9 = v9 + 10.22
+    v8 = 0.007 * v2
+    v7 = -0.006 * v5
+    v10 = -0.84 * t
+    v11 = 2 * depth
+    v7 = v8 + v7
+    v10 = v7 + v10
+    v11 = v10 + v11
+    v10 = 0.009 * v6
+    v7 = 0.005 * v2
+    v8 = 0.4 * t
+    v7 = v10 + v7
+    v8 = v7 + v8
+    v8 = v8 + 10.22
+    v7 = 0.58 * depth
+    v7 = 0.42 + v7
+    v7 = 4 * v7
+    v10 = sin(v9)
+    v12 = cos(v11)
+    v13 = v10 - v12
+    v13 = v7 * v13
+    v13 = v5 + v13
+    v11 = sin(v11)
+    v5 = cos(v8)
+    v14 = v11 - v5
+    v14 = v7 * v14
+    v14 = v6 + v14
+    v8 = sin(v8)
+    v9 = cos(v9)
+    v6 = v8 - v9
+    v6 = v7 * v6
+    v6 = v2 + v6
+    -- Camera pitch, yaw and roll
+    v2 = 0.29 * t
+    v2 = 10.22 + v2
+    v15 = sin(v2)
+    v15 = 0.095 * v15
+    v16 = 0.33 * t
+    v16 = 10.22 + v16
+    v17 = cos(v16)
+    v17 = 0.11 * v17
+    v18 = 0.49 * t
+    v18 = 10.22 + v18
+    v19 = sin(v18)
+    v19 = 0.057 * v19
+    v19 = -0.02 + v19
+    v20 = cos(v15)
+    v21 = v14 * v20
+    v15 = sin(v15)
+    v22 = v6 * v15
+    v22 = v21 - v22
+    v21 = v14 * v15
+    v23 = v6 * v20
+    v23 = v21 + v23
+    v21 = cos(v17)
+    v24 = v13 * v21
+    v17 = sin(v17)
+    v25 = v23 * v17
+    v25 = v24 - v25
+    v24 = v13 * v17
+    v26 = v23 * v21
+    v26 = v24 + v26
+    v24 = cos(v19)
+    v27 = v25 * v24
+    v19 = sin(v19)
+    v28 = v22 * v19
+    v28 = v27 - v28
+    v27 = v25 * v19
+    v29 = v22 * v24
+    v29 = v27 + v29
+    -- Projection
+    v26 = 1560 - v26
+    v27 = 1560 / v26
+    v30 = v28 * v27
+    v31 = v29 * v27
+    -- Analytic velocity through the projection
+    v1 = sin(v1)
+    v1 = -1 * v1
+    v1 = v1 * 1.86
+    v1 = -0.54 * v1
+    v4 = v4 * v1
+    v32 = 0.005 * v4
+    v3 = v3 * v1
+    v33 = 0.008 * v3
+    v33 = v32 + v33
+    v33 = v33 + 0.65
+    v9 = v9 * v33
+    v1 = 412 * v1
+    v32 = 0.007 * v1
+    v34 = -0.006 * v4
+    v34 = v32 + v34
+    v34 = v34 + -0.84
+    v11 = -1 * v11
+    v11 = v11 * v34
+    v11 = v9 - v11
+    v11 = v7 * v11
+    v11 = v4 + v11
+    v16 = sin(v16)
+    v16 = -1 * v16
+    v16 = v16 * 0.33
+    v16 = 0.11 * v16
+    v4 = -1 * v17
+    v4 = v4 * v16
+    v9 = v11 * v21
+    v32 = v13 * v4
+    v32 = v9 + v32
+    v34 = v12 * v34
+    v12 = 0.009 * v3
+    v9 = 0.005 * v1
+    v9 = v12 + v9
+    v9 = v9 + 0.4
+    v8 = -1 * v8
+    v8 = v8 * v9
+    v8 = v34 - v8
+    v8 = v7 * v8
+    v8 = v3 + v8
+    v2 = cos(v2)
+    v2 = v2 * 0.29
+    v2 = 0.095 * v2
+    v3 = v20 * v2
+    v34 = v8 * v15
+    v12 = v14 * v3
+    v12 = v34 + v12
+    v9 = v5 * v9
+    v10 = -1 * v10
+    v33 = v10 * v33
+    v33 = v9 - v33
+    v33 = v7 * v33
+    v33 = v1 + v33
+    v1 = -1 * v15
+    v2 = v1 * v2
+    v1 = v33 * v20
+    v7 = v6 * v2
+    v7 = v1 + v7
+    v7 = v12 + v7
+    v16 = v21 * v16
+    v12 = v7 * v17
+    v1 = v23 * v16
+    v1 = v12 + v1
+    v1 = v32 - v1
+    v18 = cos(v18)
+    v18 = v18 * 0.49
+    v18 = 0.057 * v18
+    v32 = -1 * v19
+    v32 = v32 * v18
+    v12 = v1 * v24
+    v9 = v25 * v32
+    v9 = v12 + v9
+    v20 = v8 * v20
+    v2 = v14 * v2
+    v2 = v20 + v2
+    v15 = v33 * v15
+    v3 = v6 * v3
+    v3 = v15 + v3
+    v3 = v2 - v3
+    v18 = v24 * v18
+    v2 = v3 * v19
+    v15 = v22 * v18
+    v15 = v2 + v15
+    v15 = v9 - v15
+    v17 = v11 * v17
+    v16 = v13 * v16
+    v16 = v17 + v16
+    v21 = v7 * v21
+    v4 = v23 * v4
+    v4 = v21 + v4
+    v4 = v16 + v4
+    v4 = 0 - v4
+    v4 = v27 * v4
+    v4 = 0 - v4
+    v26 = v4 / v26
+    v15 = v15 * v27
+    v28 = v28 * v26
+    v28 = v15 + v28
+    v19 = v1 * v19
+    v18 = v25 * v18
+    v18 = v19 + v18
+    v24 = v3 * v24
+    v32 = v22 * v32
+    v32 = v24 + v32
+    v32 = v18 + v32
+    v32 = v32 * v27
+    v26 = v29 * v26
+    v26 = v32 + v26
+    return v30, v31, v28, v26, v27
+end
+
+-- Nova
+fields[16] = function(t, phase, radius, depth, spin)
+    local v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31, v32, v33, v34
+    -- Emitter
+    v1 = 1.59 * t
+    v2 = 3.6 * radius
+    v2 = v1 + v2
+    v1 = sin(v2)
+    v3 = cos(phase)
+    v4 = 741 * v1
+    v4 = v4 * v3
+    v5 = sin(phase)
+    v6 = 390 * v1
+    v6 = v6 * v5
+    v2 = cos(v2)
+    v7 = 333 * v2
+    -- Spatial displacement
+    v8 = 0.005 * v4
+    v9 = 0.008 * v6
+    v10 = 0.65 * t
+    v9 = v8 + v9
+    v10 = v9 + v10
+    v10 = v10 + 10.95
+    v9 = 0.007 * v7
+    v8 = -0.006 * v4
+    v11 = -0.84 * t
+    v12 = 2 * depth
+    v8 = v9 + v8
+    v11 = v8 + v11
+    v12 = v11 + v12
+    v11 = 0.009 * v6
+    v8 = 0.005 * v7
+    v9 = 0.4 * t
+    v8 = v11 + v8
+    v9 = v8 + v9
+    v9 = v9 + 10.95
+    v8 = 0.58 * depth
+    v8 = 0.42 + v8
+    v8 = 9 * v8
+    v11 = sin(v10)
+    v13 = cos(v12)
+    v14 = v11 - v13
+    v14 = v8 * v14
+    v14 = v4 + v14
+    v12 = sin(v12)
+    v4 = cos(v9)
+    v15 = v12 - v4
+    v15 = v8 * v15
+    v15 = v6 + v15
+    v9 = sin(v9)
+    v10 = cos(v10)
+    v6 = v9 - v10
+    v6 = v8 * v6
+    v6 = v7 + v6
+    -- Camera pitch, yaw and roll
+    v7 = 0.29 * t
+    v7 = 10.95 + v7
+    v16 = sin(v7)
+    v16 = 0.095 * v16
+    v17 = 0.33 * t
+    v17 = 10.95 + v17
+    v18 = cos(v17)
+    v18 = 0.11 * v18
+    v19 = 0.49 * t
+    v19 = 10.95 + v19
+    v20 = sin(v19)
+    v20 = 0.057 * v20
+    v21 = cos(v16)
+    v22 = v15 * v21
+    v16 = sin(v16)
+    v23 = v6 * v16
+    v23 = v22 - v23
+    v22 = v15 * v16
+    v24 = v6 * v21
+    v24 = v22 + v24
+    v22 = cos(v18)
+    v25 = v14 * v22
+    v18 = sin(v18)
+    v26 = v24 * v18
+    v26 = v25 - v26
+    v25 = v14 * v18
+    v27 = v24 * v22
+    v27 = v25 + v27
+    v25 = cos(v20)
+    v28 = v26 * v25
+    v20 = sin(v20)
+    v29 = v23 * v20
+    v29 = v28 - v29
+    v28 = v26 * v20
+    v30 = v23 * v25
+    v30 = v28 + v30
+    -- Projection
+    v27 = 1560 - v27
+    v28 = 1560 / v27
+    v31 = v29 * v28
+    v32 = v30 * v28
+    -- Analytic velocity through the projection
+    v2 = v2 * 1.59
+    v33 = 741 * v2
+    v3 = v33 * v3
+    v33 = 0.005 * v3
+    v2 = 390 * v2
+    v5 = v2 * v5
+    v2 = 0.008 * v5
+    v2 = v33 + v2
+    v2 = v2 + 0.65
+    v10 = v10 * v2
+    v1 = -1 * v1
+    v1 = v1 * 1.59
+    v1 = 333 * v1
+    v33 = 0.007 * v1
+    v34 = -0.006 * v3
+    v34 = v33 + v34
+    v34 = v34 + -0.84
+    v12 = -1 * v12
+    v12 = v12 * v34
+    v12 = v10 - v12
+    v12 = v8 * v12
+    v12 = v3 + v12
+    v17 = sin(v17)
+    v17 = -1 * v17
+    v17 = v17 * 0.33
+    v17 = 0.11 * v17
+    v3 = -1 * v18
+    v3 = v3 * v17
+    v10 = v12 * v22
+    v33 = v14 * v3
+    v33 = v10 + v33
+    v34 = v13 * v34
+    v13 = 0.009 * v5
+    v10 = 0.005 * v1
+    v10 = v13 + v10
+    v10 = v10 + 0.4
+    v9 = -1 * v9
+    v9 = v9 * v10
+    v9 = v34 - v9
+    v9 = v8 * v9
+    v9 = v5 + v9
+    v7 = cos(v7)
+    v7 = v7 * 0.29
+    v7 = 0.095 * v7
+    v5 = v21 * v7
+    v34 = v9 * v16
+    v13 = v15 * v5
+    v13 = v34 + v13
+    v10 = v4 * v10
+    v11 = -1 * v11
+    v2 = v11 * v2
+    v2 = v10 - v2
+    v2 = v8 * v2
+    v2 = v1 + v2
+    v1 = -1 * v16
+    v7 = v1 * v7
+    v1 = v2 * v21
+    v8 = v6 * v7
+    v8 = v1 + v8
+    v8 = v13 + v8
+    v17 = v22 * v17
+    v13 = v8 * v18
+    v1 = v24 * v17
+    v1 = v13 + v1
+    v1 = v33 - v1
+    v19 = cos(v19)
+    v19 = v19 * 0.49
+    v19 = 0.057 * v19
+    v33 = -1 * v20
+    v33 = v33 * v19
+    v13 = v1 * v25
+    v10 = v26 * v33
+    v10 = v13 + v10
+    v21 = v9 * v21
+    v7 = v15 * v7
+    v7 = v21 + v7
+    v16 = v2 * v16
+    v5 = v6 * v5
+    v5 = v16 + v5
+    v5 = v7 - v5
+    v19 = v25 * v19
+    v7 = v5 * v20
+    v16 = v23 * v19
+    v16 = v7 + v16
+    v16 = v10 - v16
+    v18 = v12 * v18
+    v17 = v14 * v17
+    v17 = v18 + v17
+    v22 = v8 * v22
+    v3 = v24 * v3
+    v3 = v22 + v3
+    v3 = v17 + v3
+    v3 = 0 - v3
+    v3 = v28 * v3
+    v3 = 0 - v3
+    v27 = v3 / v27
+    v16 = v16 * v28
+    v29 = v29 * v27
+    v29 = v16 + v29
+    v20 = v1 * v20
+    v19 = v26 * v19
+    v19 = v20 + v19
+    v25 = v5 * v25
+    v33 = v23 * v33
+    v33 = v25 + v33
+    v33 = v19 + v33
+    v33 = v33 * v28
+    v27 = v30 * v27
+    v27 = v33 + v27
+    return v31, v32, v29, v27, v28
+end
+
+-- Aurora
+fields[17] = function(t, phase, radius, depth, spin)
+    local v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31, v32, v33, v34
+    -- Emitter
+    v1 = t * 0.15
+    v1 = v1 * spin
+    v1 = phase + v1
+    v2 = cos(v1)
+    v3 = 740 * v2
+    v2 = 8 * v2
+    v2 = v2 + t
+    v4 = sin(v2)
+    v4 = 104 * v4
+    v5 = 128 * radius
+    v4 = -177 + v4
+    v5 = v4 + v5
+    v4 = v1 + t
+    v6 = cos(v4)
+    v6 = 176 * v6
+    -- Spatial displacement
+    v7 = 0.005 * v3
+    v8 = 0.008 * v5
+    v9 = 0.65 * t
+    v8 = v7 + v8
+    v9 = v8 + v9
+    v9 = v9 + 11.68
+    v8 = 0.007 * v6
+    v7 = -0.006 * v3
+    v10 = -0.84 * t
+    v11 = 2 * depth
+    v7 = v8 + v7
+    v10 = v7 + v10
+    v11 = v10 + v11
+    v10 = 0.009 * v5
+    v7 = 0.005 * v6
+    v8 = 0.4 * t
+    v7 = v10 + v7
+    v8 = v7 + v8
+    v8 = v8 + 11.68
+    v7 = 0.58 * depth
+    v7 = 0.42 + v7
+    v7 = 14 * v7
+    v10 = sin(v9)
+    v12 = cos(v11)
+    v13 = v10 - v12
+    v13 = v7 * v13
+    v13 = v3 + v13
+    v11 = sin(v11)
+    v3 = cos(v8)
+    v14 = v11 - v3
+    v14 = v7 * v14
+    v14 = v5 + v14
+    v8 = sin(v8)
+    v9 = cos(v9)
+    v5 = v8 - v9
+    v5 = v7 * v5
+    v5 = v6 + v5
+    -- Camera pitch, yaw and roll
+    v6 = 0.29 * t
+    v6 = 11.68 + v6
+    v15 = sin(v6)
+    v15 = 0.095 * v15
+    v16 = 0.33 * t
+    v16 = 11.68 + v16
+    v17 = cos(v16)
+    v17 = 0.11 * v17
+    v18 = 0.49 * t
+    v18 = 11.68 + v18
+    v19 = sin(v18)
+    v19 = 0.057 * v19
+    v19 = 0.04 + v19
+    v20 = cos(v15)
+    v21 = v14 * v20
+    v15 = sin(v15)
+    v22 = v5 * v15
+    v22 = v21 - v22
+    v21 = v14 * v15
+    v23 = v5 * v20
+    v23 = v21 + v23
+    v21 = cos(v17)
+    v24 = v13 * v21
+    v17 = sin(v17)
+    v25 = v23 * v17
+    v25 = v24 - v25
+    v24 = v13 * v17
+    v26 = v23 * v21
+    v26 = v24 + v26
+    v24 = cos(v19)
+    v27 = v25 * v24
+    v19 = sin(v19)
+    v28 = v22 * v19
+    v28 = v27 - v28
+    v27 = v25 * v19
+    v29 = v22 * v24
+    v29 = v27 + v29
+    -- Projection
+    v26 = 1560 - v26
+    v27 = 1560 / v26
+    v30 = v28 * v27
+    v31 = v29 * v27
+    -- Analytic velocity through the projection
+    v32 = 0.15 * spin
+    v1 = sin(v1)
+    v1 = -1 * v1
+    v1 = v1 * v32
+    v33 = 740 * v1
+    v34 = 0.005 * v33
+    v1 = 8 * v1
+    v1 = v1 + 1
+    v2 = cos(v2)
+    v1 = v2 * v1
+    v1 = 104 * v1
+    v2 = 0.008 * v1
+    v2 = v34 + v2
+    v2 = v2 + 0.65
+    v9 = v9 * v2
+    v32 = v32 + 1
+    v4 = sin(v4)
+    v4 = -1 * v4
+    v32 = v4 * v32
+    v32 = 176 * v32
+    v4 = 0.007 * v32
+    v34 = -0.006 * v33
+    v34 = v4 + v34
+    v34 = v34 + -0.84
+    v11 = -1 * v11
+    v11 = v11 * v34
+    v11 = v9 - v11
+    v11 = v7 * v11
+    v11 = v33 + v11
+    v16 = sin(v16)
+    v16 = -1 * v16
+    v16 = v16 * 0.33
+    v16 = 0.11 * v16
+    v33 = -1 * v17
+    v33 = v33 * v16
+    v9 = v11 * v21
+    v4 = v13 * v33
+    v4 = v9 + v4
+    v34 = v12 * v34
+    v12 = 0.009 * v1
+    v9 = 0.005 * v32
+    v9 = v12 + v9
+    v9 = v9 + 0.4
+    v8 = -1 * v8
+    v8 = v8 * v9
+    v8 = v34 - v8
+    v8 = v7 * v8
+    v8 = v1 + v8
+    v6 = cos(v6)
+    v6 = v6 * 0.29
+    v6 = 0.095 * v6
+    v1 = v20 * v6
+    v34 = v8 * v15
+    v12 = v14 * v1
+    v12 = v34 + v12
+    v9 = v3 * v9
+    v10 = -1 * v10
+    v2 = v10 * v2
+    v2 = v9 - v2
+    v2 = v7 * v2
+    v2 = v32 + v2
+    v32 = -1 * v15
+    v6 = v32 * v6
+    v32 = v2 * v20
+    v7 = v5 * v6
+    v7 = v32 + v7
+    v7 = v12 + v7
+    v16 = v21 * v16
+    v12 = v7 * v17
+    v32 = v23 * v16
+    v32 = v12 + v32
+    v32 = v4 - v32
+    v18 = cos(v18)
+    v18 = v18 * 0.49
+    v18 = 0.057 * v18
+    v4 = -1 * v19
+    v4 = v4 * v18
+    v12 = v32 * v24
+    v9 = v25 * v4
+    v9 = v12 + v9
+    v20 = v8 * v20
+    v6 = v14 * v6
+    v6 = v20 + v6
+    v15 = v2 * v15
+    v1 = v5 * v1
+    v1 = v15 + v1
+    v1 = v6 - v1
+    v18 = v24 * v18
+    v6 = v1 * v19
+    v15 = v22 * v18
+    v15 = v6 + v15
+    v15 = v9 - v15
+    v17 = v11 * v17
+    v16 = v13 * v16
+    v16 = v17 + v16
+    v21 = v7 * v21
+    v33 = v23 * v33
+    v33 = v21 + v33
+    v33 = v16 + v33
+    v33 = 0 - v33
+    v33 = v27 * v33
+    v33 = 0 - v33
+    v26 = v33 / v26
+    v15 = v15 * v27
+    v28 = v28 * v26
+    v28 = v15 + v28
+    v19 = v32 * v19
+    v18 = v25 * v18
+    v18 = v19 + v18
+    v24 = v1 * v24
+    v4 = v22 * v4
+    v4 = v24 + v4
+    v4 = v18 + v4
+    v4 = v4 * v27
+    v26 = v29 * v26
+    v26 = v4 + v26
+    return v30, v31, v28, v26, v27
+end
+
+-- Cascade
+fields[18] = function(t, phase, radius, depth, spin)
+    local v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31, v32, v33, v34
+    -- Emitter
+    v1 = cos(phase)
+    v1 = 723 * v1
+    v2 = radius * 6.28
+    v2 = v2 + t
+    v3 = sin(v2)
+    v4 = 409 * v3
+    v2 = cos(v2)
+    v5 = 224 * v2
+    -- Spatial displacement
+    v6 = 0.005 * v1
+    v7 = 0.008 * v4
+    v8 = 0.65 * t
+    v7 = v6 + v7
+    v8 = v7 + v8
+    v8 = v8 + 12.41
+    v7 = 0.007 * v5
+    v6 = -0.006 * v1
+    v9 = -0.84 * t
+    v10 = 2 * depth
+    v6 = v7 + v6
+    v9 = v6 + v9
+    v10 = v9 + v10
+    v9 = 0.009 * v4
+    v6 = 0.005 * v5
+    v7 = 0.4 * t
+    v6 = v9 + v6
+    v7 = v6 + v7
+    v7 = v7 + 12.41
+    v6 = 0.58 * depth
+    v6 = 0.42 + v6
+    v6 = 8 * v6
+    v9 = sin(v8)
+    v11 = cos(v10)
+    v12 = v9 - v11
+    v12 = v6 * v12
+    v12 = v1 + v12
+    v10 = sin(v10)
+    v1 = cos(v7)
+    v13 = v10 - v1
+    v13 = v6 * v13
+    v13 = v4 + v13
+    v7 = sin(v7)
+    v8 = cos(v8)
+    v4 = v7 - v8
+    v4 = v6 * v4
+    v4 = v5 + v4
+    -- Camera pitch, yaw and roll
+    v5 = 0.29 * t
+    v5 = 12.41 + v5
+    v14 = sin(v5)
+    v14 = 0.095 * v14
+    v15 = 0.33 * t
+    v15 = 12.41 + v15
+    v16 = cos(v15)
+    v16 = 0.11 * v16
+    v17 = 0.49 * t
+    v17 = 12.41 + v17
+    v18 = sin(v17)
+    v18 = 0.057 * v18
+    v18 = 0.23 + v18
+    v19 = cos(v14)
+    v20 = v13 * v19
+    v14 = sin(v14)
+    v21 = v4 * v14
+    v21 = v20 - v21
+    v20 = v13 * v14
+    v22 = v4 * v19
+    v22 = v20 + v22
+    v20 = cos(v16)
+    v23 = v12 * v20
+    v16 = sin(v16)
+    v24 = v22 * v16
+    v24 = v23 - v24
+    v23 = v12 * v16
+    v25 = v22 * v20
+    v25 = v23 + v25
+    v23 = cos(v18)
+    v26 = v24 * v23
+    v18 = sin(v18)
+    v27 = v21 * v18
+    v27 = v26 - v27
+    v26 = v24 * v18
+    v28 = v21 * v23
+    v28 = v26 + v28
+    -- Projection
+    v25 = 1560 - v25
+    v26 = 1560 / v25
+    v29 = v27 * v26
+    v30 = v28 * v26
+    -- Analytic velocity through the projection
+    v2 = 409 * v2
+    v31 = 0.008 * v2
+    v31 = v31 + 0.65
+    v8 = v8 * v31
+    v3 = -1 * v3
+    v3 = 224 * v3
+    v32 = 0.007 * v3
+    v32 = v32 + -0.84
+    v10 = -1 * v10
+    v10 = v10 * v32
+    v10 = v8 - v10
+    v10 = v6 * v10
+    v15 = sin(v15)
+    v15 = -1 * v15
+    v15 = v15 * 0.33
+    v15 = 0.11 * v15
+    v8 = -1 * v16
+    v8 = v8 * v15
+    v33 = v10 * v20
+    v34 = v12 * v8
+    v34 = v33 + v34
+    v32 = v11 * v32
+    v11 = 0.009 * v2
+    v33 = 0.005 * v3
+    v33 = v11 + v33
+    v33 = v33 + 0.4
+    v7 = -1 * v7
+    v7 = v7 * v33
+    v7 = v32 - v7
+    v7 = v6 * v7
+    v7 = v2 + v7
+    v5 = cos(v5)
+    v5 = v5 * 0.29
+    v5 = 0.095 * v5
+    v2 = v19 * v5
+    v32 = v7 * v14
+    v11 = v13 * v2
+    v11 = v32 + v11
+    v33 = v1 * v33
+    v9 = -1 * v9
+    v31 = v9 * v31
+    v31 = v33 - v31
+    v31 = v6 * v31
+    v31 = v3 + v31
+    v3 = -1 * v14
+    v5 = v3 * v5
+    v3 = v31 * v19
+    v6 = v4 * v5
+    v6 = v3 + v6
+    v6 = v11 + v6
+    v15 = v20 * v15
+    v11 = v6 * v16
+    v3 = v22 * v15
+    v3 = v11 + v3
+    v3 = v34 - v3
+    v17 = cos(v17)
+    v17 = v17 * 0.49
+    v17 = 0.057 * v17
+    v34 = -1 * v18
+    v34 = v34 * v17
+    v11 = v3 * v23
+    v33 = v24 * v34
+    v33 = v11 + v33
+    v19 = v7 * v19
+    v5 = v13 * v5
+    v5 = v19 + v5
+    v14 = v31 * v14
+    v2 = v4 * v2
+    v2 = v14 + v2
+    v2 = v5 - v2
+    v17 = v23 * v17
+    v5 = v2 * v18
+    v14 = v21 * v17
+    v14 = v5 + v14
+    v14 = v33 - v14
+    v16 = v10 * v16
+    v15 = v12 * v15
+    v15 = v16 + v15
+    v20 = v6 * v20
+    v8 = v22 * v8
+    v8 = v20 + v8
+    v8 = v15 + v8
+    v8 = 0 - v8
+    v8 = v26 * v8
+    v8 = 0 - v8
+    v25 = v8 / v25
+    v14 = v14 * v26
+    v27 = v27 * v25
+    v27 = v14 + v27
+    v18 = v3 * v18
+    v17 = v24 * v17
+    v17 = v18 + v17
+    v23 = v2 * v23
+    v34 = v21 * v34
+    v34 = v23 + v34
+    v34 = v17 + v34
+    v34 = v34 * v26
+    v25 = v28 * v25
+    v25 = v34 + v25
+    return v29, v30, v27, v25, v26
+end
+
+-- Crown
+fields[19] = function(t, phase, radius, depth, spin)
+    local v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31, v32, v33, v34
+    -- Emitter
+    v1 = t * 0.47
+    v1 = v1 * spin
+    v1 = phase + v1
+    v2 = cos(v1)
+    v3 = 541 * v2
+    v4 = sin(v1)
+    v5 = 116 * v4
+    v1 = 9 * v1
+    v1 = v1 + t
+    v6 = sin(v1)
+    v6 = 69 * v6
+    v5 = -105 + v5
+    v6 = v5 + v6
+    v5 = 263 * v4
+    -- Spatial displacement
+    v7 = 0.005 * v3
+    v8 = 0.008 * v6
+    v9 = 0.65 * t
+    v8 = v7 + v8
+    v9 = v8 + v9
+    v9 = v9 + 13.14
+    v8 = 0.007 * v5
+    v7 = -0.006 * v3
+    v10 = -0.84 * t
+    v11 = 2 * depth
+    v7 = v8 + v7
+    v10 = v7 + v10
+    v11 = v10 + v11
+    v10 = 0.009 * v6
+    v7 = 0.005 * v5
+    v8 = 0.4 * t
+    v7 = v10 + v7
+    v8 = v7 + v8
+    v8 = v8 + 13.14
+    v7 = 0.58 * depth
+    v7 = 0.42 + v7
+    v7 = 4 * v7
+    v10 = sin(v9)
+    v12 = cos(v11)
+    v13 = v10 - v12
+    v13 = v7 * v13
+    v13 = v3 + v13
+    v11 = sin(v11)
+    v3 = cos(v8)
+    v14 = v11 - v3
+    v14 = v7 * v14
+    v14 = v6 + v14
+    v8 = sin(v8)
+    v9 = cos(v9)
+    v6 = v8 - v9
+    v6 = v7 * v6
+    v6 = v5 + v6
+    -- Camera pitch, yaw and roll
+    v5 = 0.29 * t
+    v5 = 13.14 + v5
+    v15 = sin(v5)
+    v15 = 0.095 * v15
+    v16 = 0.33 * t
+    v16 = 13.14 + v16
+    v17 = cos(v16)
+    v17 = 0.11 * v17
+    v18 = 0.49 * t
+    v18 = 13.14 + v18
+    v19 = sin(v18)
+    v19 = 0.057 * v19
+    v19 = 0.06 + v19
+    v20 = cos(v15)
+    v21 = v14 * v20
+    v15 = sin(v15)
+    v22 = v6 * v15
+    v22 = v21 - v22
+    v21 = v14 * v15
+    v23 = v6 * v20
+    v23 = v21 + v23
+    v21 = cos(v17)
+    v24 = v13 * v21
+    v17 = sin(v17)
+    v25 = v23 * v17
+    v25 = v24 - v25
+    v24 = v13 * v17
+    v26 = v23 * v21
+    v26 = v24 + v26
+    v24 = cos(v19)
+    v27 = v25 * v24
+    v19 = sin(v19)
+    v28 = v22 * v19
+    v28 = v27 - v28
+    v27 = v25 * v19
+    v29 = v22 * v24
+    v29 = v27 + v29
+    -- Projection
+    v26 = 1560 - v26
+    v27 = 1560 / v26
+    v30 = v28 * v27
+    v31 = v29 * v27
+    -- Analytic velocity through the projection
+    v32 = 0.47 * spin
+    v4 = -1 * v4
+    v4 = v4 * v32
+    v4 = 541 * v4
+    v33 = 0.005 * v4
+    v2 = v2 * v32
+    v34 = 116 * v2
+    v32 = 9 * v32
+    v32 = v32 + 1
+    v1 = cos(v1)
+    v32 = v1 * v32
+    v32 = 69 * v32
+    v32 = v34 + v32
+    v34 = 0.008 * v32
+    v34 = v33 + v34
+    v34 = v34 + 0.65
+    v9 = v9 * v34
+    v2 = 263 * v2
+    v33 = 0.007 * v2
+    v1 = -0.006 * v4
+    v1 = v33 + v1
+    v1 = v1 + -0.84
+    v11 = -1 * v11
+    v11 = v11 * v1
+    v11 = v9 - v11
+    v11 = v7 * v11
+    v11 = v4 + v11
+    v16 = sin(v16)
+    v16 = -1 * v16
+    v16 = v16 * 0.33
+    v16 = 0.11 * v16
+    v4 = -1 * v17
+    v4 = v4 * v16
+    v9 = v11 * v21
+    v33 = v13 * v4
+    v33 = v9 + v33
+    v1 = v12 * v1
+    v12 = 0.009 * v32
+    v9 = 0.005 * v2
+    v9 = v12 + v9
+    v9 = v9 + 0.4
+    v8 = -1 * v8
+    v8 = v8 * v9
+    v8 = v1 - v8
+    v8 = v7 * v8
+    v8 = v32 + v8
+    v5 = cos(v5)
+    v5 = v5 * 0.29
+    v5 = 0.095 * v5
+    v32 = v20 * v5
+    v1 = v8 * v15
+    v12 = v14 * v32
+    v12 = v1 + v12
+    v9 = v3 * v9
+    v10 = -1 * v10
+    v34 = v10 * v34
+    v34 = v9 - v34
+    v34 = v7 * v34
+    v34 = v2 + v34
+    v2 = -1 * v15
+    v5 = v2 * v5
+    v2 = v34 * v20
+    v7 = v6 * v5
+    v7 = v2 + v7
+    v7 = v12 + v7
+    v16 = v21 * v16
+    v12 = v7 * v17
+    v2 = v23 * v16
+    v2 = v12 + v2
+    v2 = v33 - v2
+    v18 = cos(v18)
+    v18 = v18 * 0.49
+    v18 = 0.057 * v18
+    v33 = -1 * v19
+    v33 = v33 * v18
+    v12 = v2 * v24
+    v9 = v25 * v33
+    v9 = v12 + v9
+    v20 = v8 * v20
+    v5 = v14 * v5
+    v5 = v20 + v5
+    v15 = v34 * v15
+    v32 = v6 * v32
+    v32 = v15 + v32
+    v32 = v5 - v32
+    v18 = v24 * v18
+    v5 = v32 * v19
+    v15 = v22 * v18
+    v15 = v5 + v15
+    v15 = v9 - v15
+    v17 = v11 * v17
+    v16 = v13 * v16
+    v16 = v17 + v16
+    v21 = v7 * v21
+    v4 = v23 * v4
+    v4 = v21 + v4
+    v4 = v16 + v4
+    v4 = 0 - v4
+    v4 = v27 * v4
+    v4 = 0 - v4
+    v26 = v4 / v26
+    v15 = v15 * v27
+    v28 = v28 * v26
+    v28 = v15 + v28
+    v19 = v2 * v19
+    v18 = v25 * v18
+    v18 = v19 + v18
+    v24 = v32 * v24
+    v33 = v22 * v33
+    v33 = v24 + v33
+    v33 = v18 + v33
+    v33 = v33 * v27
+    v26 = v29 * v26
+    v26 = v33 + v26
+    return v30, v31, v28, v26, v27
+end
+
+-- Lattice
+fields[20] = function(t, phase, radius, depth, spin)
+    local v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31, v32, v33, v34
+    -- Emitter
+    v1 = t * 0.36
+    v1 = v1 * spin
+    v1 = phase + v1
+    v2 = 3 * v1
+    v3 = cos(v2)
+    v3 = 629 * v3
+    v4 = 4 * v1
+    v5 = 0.36 * t
+    v5 = v4 + v5
+    v4 = sin(v5)
+    v4 = 283 * v4
+    v1 = 2 * v1
+    v6 = sin(v1)
+    v6 = 238 * v6
+    -- Spatial displacement
+    v7 = 0.005 * v3
+    v8 = 0.008 * v4
+    v9 = 0.65 * t
+    v8 = v7 + v8
+    v9 = v8 + v9
+    v9 = v9 + 13.87
+    v8 = 0.007 * v6
+    v7 = -0.006 * v3
+    v10 = -0.84 * t
+    v11 = 2 * depth
+    v7 = v8 + v7
+    v10 = v7 + v10
+    v11 = v10 + v11
+    v10 = 0.009 * v4
+    v7 = 0.005 * v6
+    v8 = 0.4 * t
+    v7 = v10 + v7
+    v8 = v7 + v8
+    v8 = v8 + 13.87
+    v7 = 0.58 * depth
+    v7 = 0.42 + v7
+    v7 = 7 * v7
+    v10 = sin(v9)
+    v12 = cos(v11)
+    v13 = v10 - v12
+    v13 = v7 * v13
+    v13 = v3 + v13
+    v11 = sin(v11)
+    v3 = cos(v8)
+    v14 = v11 - v3
+    v14 = v7 * v14
+    v14 = v4 + v14
+    v8 = sin(v8)
+    v9 = cos(v9)
+    v4 = v8 - v9
+    v4 = v7 * v4
+    v4 = v6 + v4
+    -- Camera pitch, yaw and roll
+    v6 = 0.29 * t
+    v6 = 13.87 + v6
+    v15 = sin(v6)
+    v15 = 0.095 * v15
+    v16 = 0.33 * t
+    v16 = 13.87 + v16
+    v17 = cos(v16)
+    v17 = 0.11 * v17
+    v18 = 0.49 * t
+    v18 = 13.87 + v18
+    v19 = sin(v18)
+    v19 = 0.057 * v19
+    v19 = -0.19 + v19
+    v20 = cos(v15)
+    v21 = v14 * v20
+    v15 = sin(v15)
+    v22 = v4 * v15
+    v22 = v21 - v22
+    v21 = v14 * v15
+    v23 = v4 * v20
+    v23 = v21 + v23
+    v21 = cos(v17)
+    v24 = v13 * v21
+    v17 = sin(v17)
+    v25 = v23 * v17
+    v25 = v24 - v25
+    v24 = v13 * v17
+    v26 = v23 * v21
+    v26 = v24 + v26
+    v24 = cos(v19)
+    v27 = v25 * v24
+    v19 = sin(v19)
+    v28 = v22 * v19
+    v28 = v27 - v28
+    v27 = v25 * v19
+    v29 = v22 * v24
+    v29 = v27 + v29
+    -- Projection
+    v26 = 1560 - v26
+    v27 = 1560 / v26
+    v30 = v28 * v27
+    v31 = v29 * v27
+    -- Analytic velocity through the projection
+    v32 = 0.36 * spin
+    v33 = 3 * v32
+    v2 = sin(v2)
+    v2 = -1 * v2
+    v33 = v2 * v33
+    v33 = 629 * v33
+    v2 = 0.005 * v33
+    v34 = 4 * v32
+    v34 = v34 + 0.36
+    v5 = cos(v5)
+    v34 = v5 * v34
+    v34 = 283 * v34
+    v5 = 0.008 * v34
+    v5 = v2 + v5
+    v5 = v5 + 0.65
+    v9 = v9 * v5
+    v32 = 2 * v32
+    v1 = cos(v1)
+    v32 = v1 * v32
+    v32 = 238 * v32
+    v1 = 0.007 * v32
+    v2 = -0.006 * v33
+    v2 = v1 + v2
+    v2 = v2 + -0.84
+    v11 = -1 * v11
+    v11 = v11 * v2
+    v11 = v9 - v11
+    v11 = v7 * v11
+    v11 = v33 + v11
+    v16 = sin(v16)
+    v16 = -1 * v16
+    v16 = v16 * 0.33
+    v16 = 0.11 * v16
+    v33 = -1 * v17
+    v33 = v33 * v16
+    v9 = v11 * v21
+    v1 = v13 * v33
+    v1 = v9 + v1
+    v2 = v12 * v2
+    v12 = 0.009 * v34
+    v9 = 0.005 * v32
+    v9 = v12 + v9
+    v9 = v9 + 0.4
+    v8 = -1 * v8
+    v8 = v8 * v9
+    v8 = v2 - v8
+    v8 = v7 * v8
+    v8 = v34 + v8
+    v6 = cos(v6)
+    v6 = v6 * 0.29
+    v6 = 0.095 * v6
+    v34 = v20 * v6
+    v2 = v8 * v15
+    v12 = v14 * v34
+    v12 = v2 + v12
+    v9 = v3 * v9
+    v10 = -1 * v10
+    v5 = v10 * v5
+    v5 = v9 - v5
+    v5 = v7 * v5
+    v5 = v32 + v5
+    v32 = -1 * v15
+    v6 = v32 * v6
+    v32 = v5 * v20
+    v7 = v4 * v6
+    v7 = v32 + v7
+    v7 = v12 + v7
+    v16 = v21 * v16
+    v12 = v7 * v17
+    v32 = v23 * v16
+    v32 = v12 + v32
+    v32 = v1 - v32
+    v18 = cos(v18)
+    v18 = v18 * 0.49
+    v18 = 0.057 * v18
+    v1 = -1 * v19
+    v1 = v1 * v18
+    v12 = v32 * v24
+    v9 = v25 * v1
+    v9 = v12 + v9
+    v20 = v8 * v20
+    v6 = v14 * v6
+    v6 = v20 + v6
+    v15 = v5 * v15
+    v34 = v4 * v34
+    v34 = v15 + v34
+    v34 = v6 - v34
+    v18 = v24 * v18
+    v6 = v34 * v19
+    v15 = v22 * v18
+    v15 = v6 + v15
+    v15 = v9 - v15
+    v17 = v11 * v17
+    v16 = v13 * v16
+    v16 = v17 + v16
+    v21 = v7 * v21
+    v33 = v23 * v33
+    v33 = v21 + v33
+    v33 = v16 + v33
+    v33 = 0 - v33
+    v33 = v27 * v33
+    v33 = 0 - v33
+    v26 = v33 / v26
+    v15 = v15 * v27
+    v28 = v28 * v26
+    v28 = v15 + v28
+    v19 = v32 * v19
+    v18 = v25 * v18
+    v18 = v19 + v18
+    v24 = v34 * v24
+    v1 = v22 * v1
+    v1 = v24 + v1
+    v1 = v18 + v1
+    v1 = v1 * v27
+    v26 = v29 * v26
+    v26 = v1 + v26
+    return v30, v31, v28, v26, v27
+end
+
+-- Hourglass
+fields[21] = function(t, phase, radius, depth, spin)
+    local v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31, v32, v33, v34
+    -- Emitter
+    v1 = t * 0.34
+    v1 = v1 * spin
+    v1 = phase + v1
+    v2 = sin(phase)
+    v1 = v1 + t
+    v3 = cos(v1)
+    v4 = 694 * v2
+    v5 = v4 * v3
+    v6 = 349 * v2
+    v1 = sin(v1)
+    v2 = 346 * v2
+    v7 = v2 * v1
+    -- Spatial displacement
+    v8 = 0.005 * v5
+    v9 = 0.008 * v6
+    v10 = 0.65 * t
+    v9 = v8 + v9
+    v10 = v9 + v10
+    v10 = v10 + 14.6
+    v9 = 0.007 * v7
+    v8 = -0.006 * v5
+    v11 = -0.84 * t
+    v12 = 2 * depth
+    v8 = v9 + v8
+    v11 = v8 + v11
+    v12 = v11 + v12
+    v11 = 0.009 * v6
+    v8 = 0.005 * v7
+    v9 = 0.4 * t
+    v8 = v11 + v8
+    v9 = v8 + v9
+    v9 = v9 + 14.6
+    v8 = 0.58 * depth
+    v8 = 0.42 + v8
+    v8 = 5 * v8
+    v11 = sin(v10)
+    v13 = cos(v12)
+    v14 = v11 - v13
+    v14 = v8 * v14
+    v14 = v5 + v14
+    v12 = sin(v12)
+    v5 = cos(v9)
+    v15 = v12 - v5
+    v15 = v8 * v15
+    v15 = v6 + v15
+    v9 = sin(v9)
+    v10 = cos(v10)
+    v6 = v9 - v10
+    v6 = v8 * v6
+    v6 = v7 + v6
+    -- Camera pitch, yaw and roll
+    v7 = 0.29 * t
+    v7 = 14.6 + v7
+    v16 = sin(v7)
+    v16 = 0.095 * v16
+    v17 = 0.33 * t
+    v17 = 14.6 + v17
+    v18 = cos(v17)
+    v18 = 0.11 * v18
+    v19 = 0.49 * t
+    v19 = 14.6 + v19
+    v20 = sin(v19)
+    v20 = 0.057 * v20
+    v20 = 0.02 + v20
+    v21 = cos(v16)
+    v22 = v15 * v21
+    v16 = sin(v16)
+    v23 = v6 * v16
+    v23 = v22 - v23
+    v22 = v15 * v16
+    v24 = v6 * v21
+    v24 = v22 + v24
+    v22 = cos(v18)
+    v25 = v14 * v22
+    v18 = sin(v18)
+    v26 = v24 * v18
+    v26 = v25 - v26
+    v25 = v14 * v18
+    v27 = v24 * v22
+    v27 = v25 + v27
+    v25 = cos(v20)
+    v28 = v26 * v25
+    v20 = sin(v20)
+    v29 = v23 * v20
+    v29 = v28 - v29
+    v28 = v26 * v20
+    v30 = v23 * v25
+    v30 = v28 + v30
+    -- Projection
+    v27 = 1560 - v27
+    v28 = 1560 / v27
+    v31 = v29 * v28
+    v32 = v30 * v28
+    -- Analytic velocity through the projection
+    v33 = 0.34 * spin
+    v33 = v33 + 1
+    v1 = -1 * v1
+    v1 = v1 * v33
+    v1 = v4 * v1
+    v4 = 0.005 * v1
+    v4 = v4 + 0.65
+    v10 = v10 * v4
+    v33 = v3 * v33
+    v33 = v2 * v33
+    v2 = 0.007 * v33
+    v3 = -0.006 * v1
+    v3 = v2 + v3
+    v3 = v3 + -0.84
+    v12 = -1 * v12
+    v12 = v12 * v3
+    v12 = v10 - v12
+    v12 = v8 * v12
+    v12 = v1 + v12
+    v17 = sin(v17)
+    v17 = -1 * v17
+    v17 = v17 * 0.33
+    v17 = 0.11 * v17
+    v1 = -1 * v18
+    v1 = v1 * v17
+    v10 = v12 * v22
+    v2 = v14 * v1
+    v2 = v10 + v2
+    v3 = v13 * v3
+    v13 = 0.005 * v33
+    v13 = v13 + 0.4
+    v9 = -1 * v9
+    v9 = v9 * v13
+    v9 = v3 - v9
+    v9 = v8 * v9
+    v7 = cos(v7)
+    v7 = v7 * 0.29
+    v7 = 0.095 * v7
+    v3 = v21 * v7
+    v10 = v9 * v16
+    v34 = v15 * v3
+    v34 = v10 + v34
+    v13 = v5 * v13
+    v11 = -1 * v11
+    v4 = v11 * v4
+    v4 = v13 - v4
+    v4 = v8 * v4
+    v4 = v33 + v4
+    v33 = -1 * v16
+    v7 = v33 * v7
+    v33 = v4 * v21
+    v8 = v6 * v7
+    v8 = v33 + v8
+    v8 = v34 + v8
+    v17 = v22 * v17
+    v34 = v8 * v18
+    v33 = v24 * v17
+    v33 = v34 + v33
+    v33 = v2 - v33
+    v19 = cos(v19)
+    v19 = v19 * 0.49
+    v19 = 0.057 * v19
+    v2 = -1 * v20
+    v2 = v2 * v19
+    v34 = v33 * v25
+    v13 = v26 * v2
+    v13 = v34 + v13
+    v21 = v9 * v21
+    v7 = v15 * v7
+    v7 = v21 + v7
+    v16 = v4 * v16
+    v3 = v6 * v3
+    v3 = v16 + v3
+    v3 = v7 - v3
+    v19 = v25 * v19
+    v7 = v3 * v20
+    v16 = v23 * v19
+    v16 = v7 + v16
+    v16 = v13 - v16
+    v18 = v12 * v18
+    v17 = v14 * v17
+    v17 = v18 + v17
+    v22 = v8 * v22
+    v1 = v24 * v1
+    v1 = v22 + v1
+    v1 = v17 + v1
+    v1 = 0 - v1
+    v1 = v28 * v1
+    v1 = 0 - v1
+    v27 = v1 / v27
+    v16 = v16 * v28
+    v29 = v29 * v27
+    v29 = v16 + v29
+    v20 = v33 * v20
+    v19 = v26 * v19
+    v19 = v20 + v19
+    v25 = v3 * v25
+    v2 = v23 * v2
+    v2 = v25 + v2
+    v2 = v19 + v2
+    v2 = v2 * v28
+    v27 = v30 * v27
+    v27 = v2 + v27
+    return v31, v32, v29, v27, v28
+end
+
+-- Tidal
+fields[22] = function(t, phase, radius, depth, spin)
+    local v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31, v32, v33, v34, v35
+    -- Emitter
+    v1 = t * 0.43
+    v1 = v1 * spin
+    v1 = phase + v1
+    v2 = cos(v1)
+    v3 = 789 * v2
+    v4 = sin(v1)
+    v5 = 182 * v4
+    v6 = 6 * v2
+    v7 = -2 * t
+    v7 = v6 + v7
+    v6 = sin(v7)
+    v6 = 94 * v6
+    v6 = v5 + v6
+    v1 = 2 * v1
+    v5 = cos(v1)
+    v5 = 233 * v5
+    -- Spatial displacement
+    v8 = 0.005 * v3
+    v9 = 0.008 * v6
+    v10 = 0.65 * t
+    v9 = v8 + v9
+    v10 = v9 + v10
+    v10 = v10 + 15.33
+    v9 = 0.007 * v5
+    v8 = -0.006 * v3
+    v11 = -0.84 * t
+    v12 = 2 * depth
+    v8 = v9 + v8
+    v11 = v8 + v11
+    v12 = v11 + v12
+    v11 = 0.009 * v6
+    v8 = 0.005 * v5
+    v9 = 0.4 * t
+    v8 = v11 + v8
+    v9 = v8 + v9
+    v9 = v9 + 15.33
+    v8 = 0.58 * depth
+    v8 = 0.42 + v8
+    v8 = 15 * v8
+    v11 = sin(v10)
+    v13 = cos(v12)
+    v14 = v11 - v13
+    v14 = v8 * v14
+    v14 = v3 + v14
+    v12 = sin(v12)
+    v3 = cos(v9)
+    v15 = v12 - v3
+    v15 = v8 * v15
+    v15 = v6 + v15
+    v9 = sin(v9)
+    v10 = cos(v10)
+    v6 = v9 - v10
+    v6 = v8 * v6
+    v6 = v5 + v6
+    -- Camera pitch, yaw and roll
+    v5 = 0.29 * t
+    v5 = 15.33 + v5
+    v16 = sin(v5)
+    v16 = 0.095 * v16
+    v17 = 0.33 * t
+    v17 = 15.33 + v17
+    v18 = cos(v17)
+    v18 = 0.11 * v18
+    v19 = 0.49 * t
+    v19 = 15.33 + v19
+    v20 = sin(v19)
+    v20 = 0.057 * v20
+    v20 = -0.09 + v20
+    v21 = cos(v16)
+    v22 = v15 * v21
+    v16 = sin(v16)
+    v23 = v6 * v16
+    v23 = v22 - v23
+    v22 = v15 * v16
+    v24 = v6 * v21
+    v24 = v22 + v24
+    v22 = cos(v18)
+    v25 = v14 * v22
+    v18 = sin(v18)
+    v26 = v24 * v18
+    v26 = v25 - v26
+    v25 = v14 * v18
+    v27 = v24 * v22
+    v27 = v25 + v27
+    v25 = cos(v20)
+    v28 = v26 * v25
+    v20 = sin(v20)
+    v29 = v23 * v20
+    v29 = v28 - v29
+    v28 = v26 * v20
+    v30 = v23 * v25
+    v30 = v28 + v30
+    -- Projection
+    v27 = 1560 - v27
+    v28 = 1560 / v27
+    v31 = v29 * v28
+    v32 = v30 * v28
+    -- Analytic velocity through the projection
+    v33 = 0.43 * spin
+    v4 = -1 * v4
+    v4 = v4 * v33
+    v34 = 789 * v4
+    v35 = 0.005 * v34
+    v2 = v2 * v33
+    v2 = 182 * v2
+    v4 = 6 * v4
+    v4 = v4 + -2
+    v7 = cos(v7)
+    v4 = v7 * v4
+    v4 = 94 * v4
+    v4 = v2 + v4
+    v2 = 0.008 * v4
+    v2 = v35 + v2
+    v2 = v2 + 0.65
+    v10 = v10 * v2
+    v33 = 2 * v33
+    v1 = sin(v1)
+    v1 = -1 * v1
+    v33 = v1 * v33
+    v33 = 233 * v33
+    v1 = 0.007 * v33
+    v35 = -0.006 * v34
+    v35 = v1 + v35
+    v35 = v35 + -0.84
+    v12 = -1 * v12
+    v12 = v12 * v35
+    v12 = v10 - v12
+    v12 = v8 * v12
+    v12 = v34 + v12
+    v17 = sin(v17)
+    v17 = -1 * v17
+    v17 = v17 * 0.33
+    v17 = 0.11 * v17
+    v34 = -1 * v18
+    v34 = v34 * v17
+    v10 = v12 * v22
+    v1 = v14 * v34
+    v1 = v10 + v1
+    v35 = v13 * v35
+    v13 = 0.009 * v4
+    v10 = 0.005 * v33
+    v10 = v13 + v10
+    v10 = v10 + 0.4
+    v9 = -1 * v9
+    v9 = v9 * v10
+    v9 = v35 - v9
+    v9 = v8 * v9
+    v9 = v4 + v9
+    v5 = cos(v5)
+    v5 = v5 * 0.29
+    v5 = 0.095 * v5
+    v4 = v21 * v5
+    v35 = v9 * v16
+    v13 = v15 * v4
+    v13 = v35 + v13
+    v10 = v3 * v10
+    v11 = -1 * v11
+    v2 = v11 * v2
+    v2 = v10 - v2
+    v2 = v8 * v2
+    v2 = v33 + v2
+    v33 = -1 * v16
+    v5 = v33 * v5
+    v33 = v2 * v21
+    v8 = v6 * v5
+    v8 = v33 + v8
+    v8 = v13 + v8
+    v17 = v22 * v17
+    v13 = v8 * v18
+    v33 = v24 * v17
+    v33 = v13 + v33
+    v33 = v1 - v33
+    v19 = cos(v19)
+    v19 = v19 * 0.49
+    v19 = 0.057 * v19
+    v1 = -1 * v20
+    v1 = v1 * v19
+    v13 = v33 * v25
+    v10 = v26 * v1
+    v10 = v13 + v10
+    v21 = v9 * v21
+    v5 = v15 * v5
+    v5 = v21 + v5
+    v16 = v2 * v16
+    v4 = v6 * v4
+    v4 = v16 + v4
+    v4 = v5 - v4
+    v19 = v25 * v19
+    v5 = v4 * v20
+    v16 = v23 * v19
+    v16 = v5 + v16
+    v16 = v10 - v16
+    v18 = v12 * v18
+    v17 = v14 * v17
+    v17 = v18 + v17
+    v22 = v8 * v22
+    v34 = v24 * v34
+    v34 = v22 + v34
+    v34 = v17 + v34
+    v34 = 0 - v34
+    v34 = v28 * v34
+    v34 = 0 - v34
+    v27 = v34 / v27
+    v16 = v16 * v28
+    v29 = v29 * v27
+    v29 = v16 + v29
+    v20 = v33 * v20
+    v19 = v26 * v19
+    v19 = v20 + v19
+    v25 = v4 * v25
+    v1 = v23 * v1
+    v1 = v25 + v1
+    v1 = v19 + v1
+    v1 = v1 * v28
+    v27 = v30 * v27
+    v27 = v1 + v27
+    return v31, v32, v29, v27, v28
+end
+
+-- Prism
+fields[23] = function(t, phase, radius, depth, spin)
+    local v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31, v32, v33, v34, v35
+    -- Emitter
+    v1 = t * 0.46
+    v1 = v1 * spin
+    v1 = phase + v1
+    v2 = cos(v1)
+    v3 = -3 * v1
+    v4 = cos(v3)
+    v5 = 0.29 * v4
+    v5 = v2 + v5
+    v5 = 565 * v5
+    v1 = sin(v1)
+    v3 = sin(v3)
+    v6 = 0.29 * v3
+    v6 = v1 + v6
+    v6 = 270 * v6
+    v7 = spin * 227
+    v8 = v7 * v1
+    -- Spatial displacement
+    v9 = 0.005 * v5
+    v10 = 0.008 * v6
+    v11 = 0.65 * t
+    v10 = v9 + v10
+    v11 = v10 + v11
+    v11 = v11 + 16.06
+    v10 = 0.007 * v8
+    v9 = -0.006 * v5
+    v12 = -0.84 * t
+    v13 = 2 * depth
+    v9 = v10 + v9
+    v12 = v9 + v12
+    v13 = v12 + v13
+    v12 = 0.009 * v6
+    v9 = 0.005 * v8
+    v10 = 0.4 * t
+    v9 = v12 + v9
+    v10 = v9 + v10
+    v10 = v10 + 16.06
+    v9 = 0.58 * depth
+    v9 = 0.42 + v9
+    v9 = 3 * v9
+    v12 = sin(v11)
+    v14 = cos(v13)
+    v15 = v12 - v14
+    v15 = v9 * v15
+    v15 = v5 + v15
+    v13 = sin(v13)
+    v5 = cos(v10)
+    v16 = v13 - v5
+    v16 = v9 * v16
+    v16 = v6 + v16
+    v10 = sin(v10)
+    v11 = cos(v11)
+    v6 = v10 - v11
+    v6 = v9 * v6
+    v6 = v8 + v6
+    -- Camera pitch, yaw and roll
+    v8 = 0.29 * t
+    v8 = 16.06 + v8
+    v17 = sin(v8)
+    v17 = 0.095 * v17
+    v18 = 0.33 * t
+    v18 = 16.06 + v18
+    v19 = cos(v18)
+    v19 = 0.11 * v19
+    v20 = 0.49 * t
+    v20 = 16.06 + v20
+    v21 = sin(v20)
+    v21 = 0.057 * v21
+    v21 = 0.19 + v21
+    v22 = cos(v17)
+    v23 = v16 * v22
+    v17 = sin(v17)
+    v24 = v6 * v17
+    v24 = v23 - v24
+    v23 = v16 * v17
+    v25 = v6 * v22
+    v25 = v23 + v25
+    v23 = cos(v19)
+    v26 = v15 * v23
+    v19 = sin(v19)
+    v27 = v25 * v19
+    v27 = v26 - v27
+    v26 = v15 * v19
+    v28 = v25 * v23
+    v28 = v26 + v28
+    v26 = cos(v21)
+    v29 = v27 * v26
+    v21 = sin(v21)
+    v30 = v24 * v21
+    v30 = v29 - v30
+    v29 = v27 * v21
+    v31 = v24 * v26
+    v31 = v29 + v31
+    -- Projection
+    v28 = 1560 - v28
+    v29 = 1560 / v28
+    v32 = v30 * v29
+    v33 = v31 * v29
+    -- Analytic velocity through the projection
+    v34 = 0.46 * spin
+    v1 = -1 * v1
+    v1 = v1 * v34
+    v35 = -3 * v34
+    v3 = -1 * v3
+    v3 = v3 * v35
+    v3 = 0.29 * v3
+    v3 = v1 + v3
+    v3 = 565 * v3
+    v1 = 0.005 * v3
+    v34 = v2 * v34
+    v35 = v4 * v35
+    v35 = 0.29 * v35
+    v35 = v34 + v35
+    v35 = 270 * v35
+    v4 = 0.008 * v35
+    v4 = v1 + v4
+    v4 = v4 + 0.65
+    v11 = v11 * v4
+    v34 = v7 * v34
+    v7 = 0.007 * v34
+    v1 = -0.006 * v3
+    v1 = v7 + v1
+    v1 = v1 + -0.84
+    v13 = -1 * v13
+    v13 = v13 * v1
+    v13 = v11 - v13
+    v13 = v9 * v13
+    v13 = v3 + v13
+    v18 = sin(v18)
+    v18 = -1 * v18
+    v18 = v18 * 0.33
+    v18 = 0.11 * v18
+    v3 = -1 * v19
+    v3 = v3 * v18
+    v11 = v13 * v23
+    v7 = v15 * v3
+    v7 = v11 + v7
+    v1 = v14 * v1
+    v14 = 0.009 * v35
+    v11 = 0.005 * v34
+    v11 = v14 + v11
+    v11 = v11 + 0.4
+    v10 = -1 * v10
+    v10 = v10 * v11
+    v10 = v1 - v10
+    v10 = v9 * v10
+    v10 = v35 + v10
+    v8 = cos(v8)
+    v8 = v8 * 0.29
+    v8 = 0.095 * v8
+    v35 = v22 * v8
+    v1 = v10 * v17
+    v14 = v16 * v35
+    v14 = v1 + v14
+    v11 = v5 * v11
+    v12 = -1 * v12
+    v4 = v12 * v4
+    v4 = v11 - v4
+    v4 = v9 * v4
+    v4 = v34 + v4
+    v34 = -1 * v17
+    v8 = v34 * v8
+    v34 = v4 * v22
+    v9 = v6 * v8
+    v9 = v34 + v9
+    v9 = v14 + v9
+    v18 = v23 * v18
+    v14 = v9 * v19
+    v34 = v25 * v18
+    v34 = v14 + v34
+    v34 = v7 - v34
+    v20 = cos(v20)
+    v20 = v20 * 0.49
+    v20 = 0.057 * v20
+    v7 = -1 * v21
+    v7 = v7 * v20
+    v14 = v34 * v26
+    v11 = v27 * v7
+    v11 = v14 + v11
+    v22 = v10 * v22
+    v8 = v16 * v8
+    v8 = v22 + v8
+    v17 = v4 * v17
+    v35 = v6 * v35
+    v35 = v17 + v35
+    v35 = v8 - v35
+    v20 = v26 * v20
+    v8 = v35 * v21
+    v17 = v24 * v20
+    v17 = v8 + v17
+    v17 = v11 - v17
+    v19 = v13 * v19
+    v18 = v15 * v18
+    v18 = v19 + v18
+    v23 = v9 * v23
+    v3 = v25 * v3
+    v3 = v23 + v3
+    v3 = v18 + v3
+    v3 = 0 - v3
+    v3 = v29 * v3
+    v3 = 0 - v3
+    v28 = v3 / v28
+    v17 = v17 * v29
+    v30 = v30 * v28
+    v30 = v17 + v30
+    v21 = v34 * v21
+    v20 = v27 * v20
+    v20 = v21 + v20
+    v26 = v35 * v26
+    v7 = v24 * v7
+    v7 = v26 + v7
+    v7 = v20 + v7
+    v7 = v7 * v29
+    v28 = v31 * v28
+    v28 = v7 + v28
+    return v32, v33, v30, v28, v29
+end
+
+-- Halo
+fields[24] = function(t, phase, radius, depth, spin)
+    local v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31, v32, v33, v34, v35, v36, v37
+    -- Emitter
+    v1 = t * 0.6
+    v1 = v1 * spin
+    v1 = phase + v1
+    v2 = 6 * v1
+    v2 = v2 + t
+    v3 = cos(v2)
+    v3 = 0.09 * v3
+    v3 = 1 + v3
+    v4 = cos(v1)
+    v5 = 362 * v3
+    v6 = v5 * v4
+    v7 = sin(v1)
+    v3 = 284 * v3
+    v8 = v3 * v7
+    v9 = 3 * radius
+    v9 = v1 + v9
+    v1 = sin(v9)
+    v1 = 345 * v1
+    -- Spatial displacement
+    v10 = 0.005 * v6
+    v11 = 0.008 * v8
+    v12 = 0.65 * t
+    v11 = v10 + v11
+    v12 = v11 + v12
+    v12 = v12 + 16.79
+    v11 = 0.007 * v1
+    v10 = -0.006 * v6
+    v13 = -0.84 * t
+    v14 = 2 * depth
+    v10 = v11 + v10
+    v13 = v10 + v13
+    v14 = v13 + v14
+    v13 = 0.009 * v8
+    v10 = 0.005 * v1
+    v11 = 0.4 * t
+    v10 = v13 + v10
+    v11 = v10 + v11
+    v11 = v11 + 16.79
+    v10 = 0.58 * depth
+    v10 = 0.42 + v10
+    v10 = 2 * v10
+    v13 = sin(v12)
+    v15 = cos(v14)
+    v16 = v13 - v15
+    v16 = v10 * v16
+    v16 = v6 + v16
+    v14 = sin(v14)
+    v6 = cos(v11)
+    v17 = v14 - v6
+    v17 = v10 * v17
+    v17 = v8 + v17
+    v11 = sin(v11)
+    v12 = cos(v12)
+    v8 = v11 - v12
+    v8 = v10 * v8
+    v8 = v1 + v8
+    -- Camera pitch, yaw and roll
+    v1 = 0.29 * t
+    v1 = 16.79 + v1
+    v18 = sin(v1)
+    v18 = 0.095 * v18
+    v19 = 0.33 * t
+    v19 = 16.79 + v19
+    v20 = cos(v19)
+    v20 = 0.11 * v20
+    v21 = 0.49 * t
+    v21 = 16.79 + v21
+    v22 = sin(v21)
+    v22 = 0.057 * v22
+    v23 = cos(v18)
+    v24 = v17 * v23
+    v18 = sin(v18)
+    v25 = v8 * v18
+    v25 = v24 - v25
+    v24 = v17 * v18
+    v26 = v8 * v23
+    v26 = v24 + v26
+    v24 = cos(v20)
+    v27 = v16 * v24
+    v20 = sin(v20)
+    v28 = v26 * v20
+    v28 = v27 - v28
+    v27 = v16 * v20
+    v29 = v26 * v24
+    v29 = v27 + v29
+    v27 = cos(v22)
+    v30 = v28 * v27
+    v22 = sin(v22)
+    v31 = v25 * v22
+    v31 = v30 - v31
+    v30 = v28 * v22
+    v32 = v25 * v27
+    v32 = v30 + v32
+    -- Projection
+    v29 = 1560 - v29
+    v30 = 1560 / v29
+    v33 = v31 * v30
+    v34 = v32 * v30
+    -- Analytic velocity through the projection
+    v35 = 0.6 * spin
+    v36 = 6 * v35
+    v36 = v36 + 1
+    v2 = sin(v2)
+    v2 = -1 * v2
+    v36 = v2 * v36
+    v36 = 0.09 * v36
+    v2 = 362 * v36
+    v37 = -1 * v7
+    v37 = v37 * v35
+    v2 = v2 * v4
+    v37 = v5 * v37
+    v37 = v2 + v37
+    v2 = 0.005 * v37
+    v36 = 284 * v36
+    v4 = v4 * v35
+    v7 = v36 * v7
+    v4 = v3 * v4
+    v4 = v7 + v4
+    v7 = 0.008 * v4
+    v7 = v2 + v7
+    v7 = v7 + 0.65
+    v12 = v12 * v7
+    v9 = cos(v9)
+    v35 = v9 * v35
+    v35 = 345 * v35
+    v9 = 0.007 * v35
+    v2 = -0.006 * v37
+    v2 = v9 + v2
+    v2 = v2 + -0.84
+    v14 = -1 * v14
+    v14 = v14 * v2
+    v14 = v12 - v14
+    v14 = v10 * v14
+    v14 = v37 + v14
+    v19 = sin(v19)
+    v19 = -1 * v19
+    v19 = v19 * 0.33
+    v19 = 0.11 * v19
+    v37 = -1 * v20
+    v37 = v37 * v19
+    v12 = v14 * v24
+    v9 = v16 * v37
+    v9 = v12 + v9
+    v2 = v15 * v2
+    v15 = 0.009 * v4
+    v12 = 0.005 * v35
+    v12 = v15 + v12
+    v12 = v12 + 0.4
+    v11 = -1 * v11
+    v11 = v11 * v12
+    v11 = v2 - v11
+    v11 = v10 * v11
+    v11 = v4 + v11
+    v1 = cos(v1)
+    v1 = v1 * 0.29
+    v1 = 0.095 * v1
+    v4 = v23 * v1
+    v2 = v11 * v18
+    v15 = v17 * v4
+    v15 = v2 + v15
+    v12 = v6 * v12
+    v13 = -1 * v13
+    v7 = v13 * v7
+    v7 = v12 - v7
+    v7 = v10 * v7
+    v7 = v35 + v7
+    v35 = -1 * v18
+    v1 = v35 * v1
+    v35 = v7 * v23
+    v10 = v8 * v1
+    v10 = v35 + v10
+    v10 = v15 + v10
+    v19 = v24 * v19
+    v15 = v10 * v20
+    v35 = v26 * v19
+    v35 = v15 + v35
+    v35 = v9 - v35
+    v21 = cos(v21)
+    v21 = v21 * 0.49
+    v21 = 0.057 * v21
+    v9 = -1 * v22
+    v9 = v9 * v21
+    v15 = v35 * v27
+    v12 = v28 * v9
+    v12 = v15 + v12
+    v23 = v11 * v23
+    v1 = v17 * v1
+    v1 = v23 + v1
+    v18 = v7 * v18
+    v4 = v8 * v4
+    v4 = v18 + v4
+    v4 = v1 - v4
+    v21 = v27 * v21
+    v1 = v4 * v22
+    v18 = v25 * v21
+    v18 = v1 + v18
+    v18 = v12 - v18
+    v20 = v14 * v20
+    v19 = v16 * v19
+    v19 = v20 + v19
+    v24 = v10 * v24
+    v37 = v26 * v37
+    v37 = v24 + v37
+    v37 = v19 + v37
+    v37 = 0 - v37
+    v37 = v30 * v37
+    v37 = 0 - v37
+    v29 = v37 / v29
+    v18 = v18 * v30
+    v31 = v31 * v29
+    v31 = v18 + v31
+    v22 = v35 * v22
+    v21 = v28 * v21
+    v21 = v22 + v21
+    v27 = v4 * v27
+    v9 = v25 * v9
+    v9 = v27 + v9
+    v9 = v21 + v9
+    v9 = v9 * v30
+    v29 = v32 * v29
+    v29 = v9 + v29
+    return v33, v34, v31, v29, v30
+end
+
+-- Orbitals
+fields[25] = function(t, phase, radius, depth, spin)
+    local v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31, v32, v33, v34
+    -- Emitter
+    v1 = t * 0.43
+    v1 = v1 * spin
+    v1 = phase + v1
+    v2 = cos(v1)
+    v3 = 640 * v2
+    v4 = spin * 216
+    v5 = v4 * v2
+    v1 = sin(v1)
+    v6 = 128 * v1
+    v6 = v5 + v6
+    v5 = 300 * v1
+    -- Spatial displacement
+    v7 = 0.005 * v3
+    v8 = 0.008 * v6
+    v9 = 0.65 * t
+    v8 = v7 + v8
+    v9 = v8 + v9
+    v9 = v9 + 17.52
+    v8 = 0.007 * v5
+    v7 = -0.006 * v3
+    v10 = -0.84 * t
+    v11 = 2 * depth
+    v7 = v8 + v7
+    v10 = v7 + v10
+    v11 = v10 + v11
+    v10 = 0.009 * v6
+    v7 = 0.005 * v5
+    v8 = 0.4 * t
+    v7 = v10 + v7
+    v8 = v7 + v8
+    v8 = v8 + 17.52
+    v7 = 0.58 * depth
+    v7 = 0.42 + v7
+    v7 = 5 * v7
+    v10 = sin(v9)
+    v12 = cos(v11)
+    v13 = v10 - v12
+    v13 = v7 * v13
+    v13 = v3 + v13
+    v11 = sin(v11)
+    v3 = cos(v8)
+    v14 = v11 - v3
+    v14 = v7 * v14
+    v14 = v6 + v14
+    v8 = sin(v8)
+    v9 = cos(v9)
+    v6 = v8 - v9
+    v6 = v7 * v6
+    v6 = v5 + v6
+    -- Camera pitch, yaw and roll
+    v5 = 0.29 * t
+    v5 = 17.52 + v5
+    v15 = sin(v5)
+    v15 = 0.095 * v15
+    v16 = 0.33 * t
+    v16 = 17.52 + v16
+    v17 = cos(v16)
+    v17 = 0.11 * v17
+    v18 = 0.49 * t
+    v18 = 17.52 + v18
+    v19 = sin(v18)
+    v19 = 0.057 * v19
+    v19 = 0.03 + v19
+    v20 = cos(v15)
+    v21 = v14 * v20
+    v15 = sin(v15)
+    v22 = v6 * v15
+    v22 = v21 - v22
+    v21 = v14 * v15
+    v23 = v6 * v20
+    v23 = v21 + v23
+    v21 = cos(v17)
+    v24 = v13 * v21
+    v17 = sin(v17)
+    v25 = v23 * v17
+    v25 = v24 - v25
+    v24 = v13 * v17
+    v26 = v23 * v21
+    v26 = v24 + v26
+    v24 = cos(v19)
+    v27 = v25 * v24
+    v19 = sin(v19)
+    v28 = v22 * v19
+    v28 = v27 - v28
+    v27 = v25 * v19
+    v29 = v22 * v24
+    v29 = v27 + v29
+    -- Projection
+    v26 = 1560 - v26
+    v27 = 1560 / v26
+    v30 = v28 * v27
+    v31 = v29 * v27
+    -- Analytic velocity through the projection
+    v32 = 0.43 * spin
+    v1 = -1 * v1
+    v1 = v1 * v32
+    v33 = 640 * v1
+    v34 = 0.005 * v33
+    v1 = v4 * v1
+    v32 = v2 * v32
+    v2 = 128 * v32
+    v2 = v1 + v2
+    v1 = 0.008 * v2
+    v1 = v34 + v1
+    v1 = v1 + 0.65
+    v9 = v9 * v1
+    v32 = 300 * v32
+    v34 = 0.007 * v32
+    v4 = -0.006 * v33
+    v4 = v34 + v4
+    v4 = v4 + -0.84
+    v11 = -1 * v11
+    v11 = v11 * v4
+    v11 = v9 - v11
+    v11 = v7 * v11
+    v11 = v33 + v11
+    v16 = sin(v16)
+    v16 = -1 * v16
+    v16 = v16 * 0.33
+    v16 = 0.11 * v16
+    v33 = -1 * v17
+    v33 = v33 * v16
+    v9 = v11 * v21
+    v34 = v13 * v33
+    v34 = v9 + v34
+    v4 = v12 * v4
+    v12 = 0.009 * v2
+    v9 = 0.005 * v32
+    v9 = v12 + v9
+    v9 = v9 + 0.4
+    v8 = -1 * v8
+    v8 = v8 * v9
+    v8 = v4 - v8
+    v8 = v7 * v8
+    v8 = v2 + v8
+    v5 = cos(v5)
+    v5 = v5 * 0.29
+    v5 = 0.095 * v5
+    v2 = v20 * v5
+    v4 = v8 * v15
+    v12 = v14 * v2
+    v12 = v4 + v12
+    v9 = v3 * v9
+    v10 = -1 * v10
+    v1 = v10 * v1
+    v1 = v9 - v1
+    v1 = v7 * v1
+    v1 = v32 + v1
+    v32 = -1 * v15
+    v5 = v32 * v5
+    v32 = v1 * v20
+    v7 = v6 * v5
+    v7 = v32 + v7
+    v7 = v12 + v7
+    v16 = v21 * v16
+    v12 = v7 * v17
+    v32 = v23 * v16
+    v32 = v12 + v32
+    v32 = v34 - v32
+    v18 = cos(v18)
+    v18 = v18 * 0.49
+    v18 = 0.057 * v18
+    v34 = -1 * v19
+    v34 = v34 * v18
+    v12 = v32 * v24
+    v9 = v25 * v34
+    v9 = v12 + v9
+    v20 = v8 * v20
+    v5 = v14 * v5
+    v5 = v20 + v5
+    v15 = v1 * v15
+    v2 = v6 * v2
+    v2 = v15 + v2
+    v2 = v5 - v2
+    v18 = v24 * v18
+    v5 = v2 * v19
+    v15 = v22 * v18
+    v15 = v5 + v15
+    v15 = v9 - v15
+    v17 = v11 * v17
+    v16 = v13 * v16
+    v16 = v17 + v16
+    v21 = v7 * v21
+    v33 = v23 * v33
+    v33 = v21 + v33
+    v33 = v16 + v33
+    v33 = 0 - v33
+    v33 = v27 * v33
+    v33 = 0 - v33
+    v26 = v33 / v26
+    v15 = v15 * v27
+    v28 = v28 * v26
+    v28 = v15 + v28
+    v19 = v32 * v19
+    v18 = v25 * v18
+    v18 = v19 + v18
+    v24 = v2 * v24
+    v34 = v22 * v34
+    v34 = v24 + v34
+    v34 = v18 + v34
+    v34 = v34 * v27
+    v26 = v29 * v26
+    v26 = v34 + v26
+    return v30, v31, v28, v26, v27
+end
+
+-- Fireflies
+fields[26] = function(t, phase, radius, depth, spin)
+    local v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31, v32, v33, v34
+    -- Emitter
+    v1 = t * 0.19
+    v1 = v1 * spin
+    v1 = phase + v1
+    v2 = phase * 2.13
+    v3 = t * 0.54
+    v3 = v2 + v3
+    v2 = cos(v1)
+    v4 = 679 * v2
+    v5 = sin(v3)
+    v6 = 71 * v5
+    v6 = v4 + v6
+    v4 = sin(v1)
+    v7 = 210 * v4
+    v8 = cos(v3)
+    v9 = 136 * v8
+    v9 = v7 + v9
+    v1 = v3 + v1
+    v3 = sin(v1)
+    v3 = 255 * v3
+    -- Spatial displacement
+    v7 = 0.005 * v6
+    v10 = 0.008 * v9
+    v11 = 0.65 * t
+    v10 = v7 + v10
+    v11 = v10 + v11
+    v11 = v11 + 18.25
+    v10 = 0.007 * v3
+    v7 = -0.006 * v6
+    v12 = -0.84 * t
+    v13 = 2 * depth
+    v7 = v10 + v7
+    v12 = v7 + v12
+    v13 = v12 + v13
+    v12 = 0.009 * v9
+    v7 = 0.005 * v3
+    v10 = 0.4 * t
+    v7 = v12 + v7
+    v10 = v7 + v10
+    v10 = v10 + 18.25
+    v7 = 0.58 * depth
+    v7 = 0.42 + v7
+    v7 = 28 * v7
+    v12 = sin(v11)
+    v14 = cos(v13)
+    v15 = v12 - v14
+    v15 = v7 * v15
+    v15 = v6 + v15
+    v13 = sin(v13)
+    v6 = cos(v10)
+    v16 = v13 - v6
+    v16 = v7 * v16
+    v16 = v9 + v16
+    v10 = sin(v10)
+    v11 = cos(v11)
+    v9 = v10 - v11
+    v9 = v7 * v9
+    v9 = v3 + v9
+    -- Camera pitch, yaw and roll
+    v3 = 0.29 * t
+    v3 = 18.25 + v3
+    v17 = sin(v3)
+    v17 = 0.095 * v17
+    v18 = 0.33 * t
+    v18 = 18.25 + v18
+    v19 = cos(v18)
+    v19 = 0.11 * v19
+    v20 = 0.49 * t
+    v20 = 18.25 + v20
+    v21 = sin(v20)
+    v21 = 0.057 * v21
+    v21 = -0.08 + v21
+    v22 = cos(v17)
+    v23 = v16 * v22
+    v17 = sin(v17)
+    v24 = v9 * v17
+    v24 = v23 - v24
+    v23 = v16 * v17
+    v25 = v9 * v22
+    v25 = v23 + v25
+    v23 = cos(v19)
+    v26 = v15 * v23
+    v19 = sin(v19)
+    v27 = v25 * v19
+    v27 = v26 - v27
+    v26 = v15 * v19
+    v28 = v25 * v23
+    v28 = v26 + v28
+    v26 = cos(v21)
+    v29 = v27 * v26
+    v21 = sin(v21)
+    v30 = v24 * v21
+    v30 = v29 - v30
+    v29 = v27 * v21
+    v31 = v24 * v26
+    v31 = v29 + v31
+    -- Projection
+    v28 = 1560 - v28
+    v29 = 1560 / v28
+    v32 = v30 * v29
+    v33 = v31 * v29
+    -- Analytic velocity through the projection
+    v34 = 0.19 * spin
+    v4 = -1 * v4
+    v4 = v4 * v34
+    v4 = 679 * v4
+    v8 = v8 * 0.54
+    v8 = 71 * v8
+    v8 = v4 + v8
+    v4 = 0.005 * v8
+    v2 = v2 * v34
+    v2 = 210 * v2
+    v5 = -1 * v5
+    v5 = v5 * 0.54
+    v5 = 136 * v5
+    v5 = v2 + v5
+    v2 = 0.008 * v5
+    v2 = v4 + v2
+    v2 = v2 + 0.65
+    v11 = v11 * v2
+    v34 = 0.54 + v34
+    v1 = cos(v1)
+    v34 = v1 * v34
+    v34 = 255 * v34
+    v1 = 0.007 * v34
+    v4 = -0.006 * v8
+    v4 = v1 + v4
+    v4 = v4 + -0.84
+    v13 = -1 * v13
+    v13 = v13 * v4
+    v13 = v11 - v13
+    v13 = v7 * v13
+    v13 = v8 + v13
+    v18 = sin(v18)
+    v18 = -1 * v18
+    v18 = v18 * 0.33
+    v18 = 0.11 * v18
+    v8 = -1 * v19
+    v8 = v8 * v18
+    v11 = v13 * v23
+    v1 = v15 * v8
+    v1 = v11 + v1
+    v4 = v14 * v4
+    v14 = 0.009 * v5
+    v11 = 0.005 * v34
+    v11 = v14 + v11
+    v11 = v11 + 0.4
+    v10 = -1 * v10
+    v10 = v10 * v11
+    v10 = v4 - v10
+    v10 = v7 * v10
+    v10 = v5 + v10
+    v3 = cos(v3)
+    v3 = v3 * 0.29
+    v3 = 0.095 * v3
+    v5 = v22 * v3
+    v4 = v10 * v17
+    v14 = v16 * v5
+    v14 = v4 + v14
+    v11 = v6 * v11
+    v12 = -1 * v12
+    v2 = v12 * v2
+    v2 = v11 - v2
+    v2 = v7 * v2
+    v2 = v34 + v2
+    v34 = -1 * v17
+    v3 = v34 * v3
+    v34 = v2 * v22
+    v7 = v9 * v3
+    v7 = v34 + v7
+    v7 = v14 + v7
+    v18 = v23 * v18
+    v14 = v7 * v19
+    v34 = v25 * v18
+    v34 = v14 + v34
+    v34 = v1 - v34
+    v20 = cos(v20)
+    v20 = v20 * 0.49
+    v20 = 0.057 * v20
+    v1 = -1 * v21
+    v1 = v1 * v20
+    v14 = v34 * v26
+    v11 = v27 * v1
+    v11 = v14 + v11
+    v22 = v10 * v22
+    v3 = v16 * v3
+    v3 = v22 + v3
+    v17 = v2 * v17
+    v5 = v9 * v5
+    v5 = v17 + v5
+    v5 = v3 - v5
+    v20 = v26 * v20
+    v3 = v5 * v21
+    v17 = v24 * v20
+    v17 = v3 + v17
+    v17 = v11 - v17
+    v19 = v13 * v19
+    v18 = v15 * v18
+    v18 = v19 + v18
+    v23 = v7 * v23
+    v8 = v25 * v8
+    v8 = v23 + v8
+    v8 = v18 + v8
+    v8 = 0 - v8
+    v8 = v29 * v8
+    v8 = 0 - v8
+    v28 = v8 / v28
+    v17 = v17 * v29
+    v30 = v30 * v28
+    v30 = v17 + v30
+    v21 = v34 * v21
+    v20 = v27 * v20
+    v20 = v21 + v20
+    v26 = v5 * v26
+    v1 = v24 * v1
+    v1 = v26 + v1
+    v1 = v20 + v1
+    v1 = v1 * v29
+    v28 = v31 * v28
+    v28 = v1 + v28
+    return v32, v33, v30, v28, v29
+end
+
+-- Flux
+fields[27] = function(t, phase, radius, depth, spin)
+    local v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31, v32, v33, v34, v35, v36
+    -- Emitter
+    v1 = t * 0.62
+    v1 = v1 * spin
+    v1 = phase + v1
+    v2 = phase * 2.13
+    v3 = t * 0.54
+    v3 = v2 + v3
+    v2 = cos(v1)
+    v4 = cos(v3)
+    v5 = 0.32 * v4
+    v5 = 1 + v5
+    v2 = 522 * v2
+    v6 = v2 * v5
+    v7 = 2 * v1
+    v8 = sin(v7)
+    v9 = 0.7 + depth
+    v8 = 256 * v8
+    v8 = v8 * v9
+    v3 = sin(v3)
+    v10 = 332 * v3
+    -- Spatial displacement
+    v11 = 0.005 * v6
+    v12 = 0.008 * v8
+    v13 = 0.65 * t
+    v12 = v11 + v12
+    v13 = v12 + v13
+    v13 = v13 + 18.98
+    v12 = 0.007 * v10
+    v11 = -0.006 * v6
+    v14 = -0.84 * t
+    v15 = 2 * depth
+    v11 = v12 + v11
+    v14 = v11 + v14
+    v15 = v14 + v15
+    v14 = 0.009 * v8
+    v11 = 0.005 * v10
+    v12 = 0.4 * t
+    v11 = v14 + v11
+    v12 = v11 + v12
+    v12 = v12 + 18.98
+    v11 = 0.58 * depth
+    v11 = 0.42 + v11
+    v11 = 14 * v11
+    v14 = sin(v13)
+    v16 = cos(v15)
+    v17 = v14 - v16
+    v17 = v11 * v17
+    v17 = v6 + v17
+    v15 = sin(v15)
+    v6 = cos(v12)
+    v18 = v15 - v6
+    v18 = v11 * v18
+    v18 = v8 + v18
+    v12 = sin(v12)
+    v13 = cos(v13)
+    v8 = v12 - v13
+    v8 = v11 * v8
+    v8 = v10 + v8
+    -- Camera pitch, yaw and roll
+    v10 = 0.29 * t
+    v10 = 18.98 + v10
+    v19 = sin(v10)
+    v19 = 0.095 * v19
+    v20 = 0.33 * t
+    v20 = 18.98 + v20
+    v21 = cos(v20)
+    v21 = 0.11 * v21
+    v22 = 0.49 * t
+    v22 = 18.98 + v22
+    v23 = sin(v22)
+    v23 = 0.057 * v23
+    v23 = 0.15 + v23
+    v24 = cos(v19)
+    v25 = v18 * v24
+    v19 = sin(v19)
+    v26 = v8 * v19
+    v26 = v25 - v26
+    v25 = v18 * v19
+    v27 = v8 * v24
+    v27 = v25 + v27
+    v25 = cos(v21)
+    v28 = v17 * v25
+    v21 = sin(v21)
+    v29 = v27 * v21
+    v29 = v28 - v29
+    v28 = v17 * v21
+    v30 = v27 * v25
+    v30 = v28 + v30
+    v28 = cos(v23)
+    v31 = v29 * v28
+    v23 = sin(v23)
+    v32 = v26 * v23
+    v32 = v31 - v32
+    v31 = v29 * v23
+    v33 = v26 * v28
+    v33 = v31 + v33
+    -- Projection
+    v30 = 1560 - v30
+    v31 = 1560 / v30
+    v34 = v32 * v31
+    v35 = v33 * v31
+    -- Analytic velocity through the projection
+    v36 = 0.62 * spin
+    v1 = sin(v1)
+    v1 = -1 * v1
+    v1 = v1 * v36
+    v1 = 522 * v1
+    v3 = -1 * v3
+    v3 = v3 * 0.54
+    v3 = 0.32 * v3
+    v5 = v1 * v5
+    v3 = v2 * v3
+    v3 = v5 + v3
+    v5 = 0.005 * v3
+    v36 = 2 * v36
+    v7 = cos(v7)
+    v36 = v7 * v36
+    v36 = 256 * v36
+    v9 = v36 * v9
+    v36 = 0.008 * v9
+    v36 = v5 + v36
+    v36 = v36 + 0.65
+    v13 = v13 * v36
+    v4 = v4 * 0.54
+    v4 = 332 * v4
+    v5 = 0.007 * v4
+    v7 = -0.006 * v3
+    v7 = v5 + v7
+    v7 = v7 + -0.84
+    v15 = -1 * v15
+    v15 = v15 * v7
+    v15 = v13 - v15
+    v15 = v11 * v15
+    v15 = v3 + v15
+    v20 = sin(v20)
+    v20 = -1 * v20
+    v20 = v20 * 0.33
+    v20 = 0.11 * v20
+    v3 = -1 * v21
+    v3 = v3 * v20
+    v13 = v15 * v25
+    v5 = v17 * v3
+    v5 = v13 + v5
+    v7 = v16 * v7
+    v16 = 0.009 * v9
+    v13 = 0.005 * v4
+    v13 = v16 + v13
+    v13 = v13 + 0.4
+    v12 = -1 * v12
+    v12 = v12 * v13
+    v12 = v7 - v12
+    v12 = v11 * v12
+    v12 = v9 + v12
+    v10 = cos(v10)
+    v10 = v10 * 0.29
+    v10 = 0.095 * v10
+    v9 = v24 * v10
+    v7 = v12 * v19
+    v16 = v18 * v9
+    v16 = v7 + v16
+    v13 = v6 * v13
+    v14 = -1 * v14
+    v36 = v14 * v36
+    v36 = v13 - v36
+    v36 = v11 * v36
+    v36 = v4 + v36
+    v4 = -1 * v19
+    v10 = v4 * v10
+    v4 = v36 * v24
+    v11 = v8 * v10
+    v11 = v4 + v11
+    v11 = v16 + v11
+    v20 = v25 * v20
+    v16 = v11 * v21
+    v4 = v27 * v20
+    v4 = v16 + v4
+    v4 = v5 - v4
+    v22 = cos(v22)
+    v22 = v22 * 0.49
+    v22 = 0.057 * v22
+    v5 = -1 * v23
+    v5 = v5 * v22
+    v16 = v4 * v28
+    v13 = v29 * v5
+    v13 = v16 + v13
+    v24 = v12 * v24
+    v10 = v18 * v10
+    v10 = v24 + v10
+    v19 = v36 * v19
+    v9 = v8 * v9
+    v9 = v19 + v9
+    v9 = v10 - v9
+    v22 = v28 * v22
+    v10 = v9 * v23
+    v19 = v26 * v22
+    v19 = v10 + v19
+    v19 = v13 - v19
+    v21 = v15 * v21
+    v20 = v17 * v20
+    v20 = v21 + v20
+    v25 = v11 * v25
+    v3 = v27 * v3
+    v3 = v25 + v3
+    v3 = v20 + v3
+    v3 = 0 - v3
+    v3 = v31 * v3
+    v3 = 0 - v3
+    v30 = v3 / v30
+    v19 = v19 * v31
+    v32 = v32 * v30
+    v32 = v19 + v32
+    v23 = v4 * v23
+    v22 = v29 * v22
+    v22 = v23 + v22
+    v28 = v9 * v28
+    v5 = v26 * v5
+    v5 = v28 + v5
+    v5 = v22 + v5
+    v5 = v5 * v31
+    v30 = v33 * v30
+    v30 = v5 + v30
+    return v34, v35, v32, v30, v31
+end
+
+-- Gyroscope
+fields[28] = function(t, phase, radius, depth, spin)
+    local v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31, v32, v33, v34, v35, v36, v37, v38
+    -- Emitter
+    v1 = t * 0.69
+    v1 = v1 * spin
+    v1 = phase + v1
+    v2 = cos(v1)
+    v3 = 508 * v2
+    v1 = sin(v1)
+    v4 = 277 * v1
+    v5 = cos(phase)
+    v5 = 225 * v5
+    v6 = 0.67 * t
+    v7 = cos(v6)
+    v8 = v4 * v7
+    v6 = sin(v6)
+    v9 = v5 * v6
+    v9 = v8 - v9
+    v8 = v4 * v6
+    v10 = v5 * v7
+    v10 = v8 + v10
+    -- Spatial displacement
+    v8 = 0.005 * v3
+    v11 = 0.008 * v9
+    v12 = 0.65 * t
+    v11 = v8 + v11
+    v12 = v11 + v12
+    v12 = v12 + 19.71
+    v11 = 0.007 * v10
+    v8 = -0.006 * v3
+    v13 = -0.84 * t
+    v14 = 2 * depth
+    v8 = v11 + v8
+    v13 = v8 + v13
+    v14 = v13 + v14
+    v13 = 0.009 * v9
+    v8 = 0.005 * v10
+    v11 = 0.4 * t
+    v8 = v13 + v8
+    v11 = v8 + v11
+    v11 = v11 + 19.71
+    v8 = 0.58 * depth
+    v8 = 0.42 + v8
+    v8 = 2 * v8
+    v13 = sin(v12)
+    v15 = cos(v14)
+    v16 = v13 - v15
+    v16 = v8 * v16
+    v16 = v3 + v16
+    v14 = sin(v14)
+    v3 = cos(v11)
+    v17 = v14 - v3
+    v17 = v8 * v17
+    v17 = v9 + v17
+    v11 = sin(v11)
+    v12 = cos(v12)
+    v9 = v11 - v12
+    v9 = v8 * v9
+    v9 = v10 + v9
+    -- Camera pitch, yaw and roll
+    v10 = 0.29 * t
+    v10 = 19.71 + v10
+    v18 = sin(v10)
+    v18 = 0.095 * v18
+    v19 = 0.33 * t
+    v19 = 19.71 + v19
+    v20 = cos(v19)
+    v20 = 0.11 * v20
+    v21 = 0.49 * t
+    v21 = 19.71 + v21
+    v22 = sin(v21)
+    v22 = 0.057 * v22
+    v22 = 0.06 + v22
+    v23 = cos(v18)
+    v24 = v17 * v23
+    v18 = sin(v18)
+    v25 = v9 * v18
+    v25 = v24 - v25
+    v24 = v17 * v18
+    v26 = v9 * v23
+    v26 = v24 + v26
+    v24 = cos(v20)
+    v27 = v16 * v24
+    v20 = sin(v20)
+    v28 = v26 * v20
+    v28 = v27 - v28
+    v27 = v16 * v20
+    v29 = v26 * v24
+    v29 = v27 + v29
+    v27 = cos(v22)
+    v30 = v28 * v27
+    v22 = sin(v22)
+    v31 = v25 * v22
+    v31 = v30 - v31
+    v30 = v28 * v22
+    v32 = v25 * v27
+    v32 = v30 + v32
+    -- Projection
+    v29 = 1560 - v29
+    v30 = 1560 / v29
+    v33 = v31 * v30
+    v34 = v32 * v30
+    -- Analytic velocity through the projection
+    v35 = 0.69 * spin
+    v1 = -1 * v1
+    v1 = v1 * v35
+    v1 = 508 * v1
+    v36 = 0.005 * v1
+    v35 = v2 * v35
+    v35 = 277 * v35
+    v2 = -1 * v6
+    v2 = v2 * 0.67
+    v37 = v35 * v7
+    v38 = v4 * v2
+    v38 = v37 + v38
+    v7 = v7 * 0.67
+    v37 = v5 * v7
+    v37 = v38 - v37
+    v38 = 0.008 * v37
+    v38 = v36 + v38
+    v38 = v38 + 0.65
+    v12 = v12 * v38
+    v6 = v35 * v6
+    v7 = v4 * v7
+    v7 = v6 + v7
+    v2 = v5 * v2
+    v2 = v7 + v2
+    v7 = 0.007 * v2
+    v5 = -0.006 * v1
+    v5 = v7 + v5
+    v5 = v5 + -0.84
+    v14 = -1 * v14
+    v14 = v14 * v5
+    v14 = v12 - v14
+    v14 = v8 * v14
+    v14 = v1 + v14
+    v19 = sin(v19)
+    v19 = -1 * v19
+    v19 = v19 * 0.33
+    v19 = 0.11 * v19
+    v1 = -1 * v20
+    v1 = v1 * v19
+    v12 = v14 * v24
+    v7 = v16 * v1
+    v7 = v12 + v7
+    v5 = v15 * v5
+    v15 = 0.009 * v37
+    v12 = 0.005 * v2
+    v12 = v15 + v12
+    v12 = v12 + 0.4
+    v11 = -1 * v11
+    v11 = v11 * v12
+    v11 = v5 - v11
+    v11 = v8 * v11
+    v11 = v37 + v11
+    v10 = cos(v10)
+    v10 = v10 * 0.29
+    v10 = 0.095 * v10
+    v37 = v23 * v10
+    v5 = v11 * v18
+    v15 = v17 * v37
+    v15 = v5 + v15
+    v12 = v3 * v12
+    v13 = -1 * v13
+    v38 = v13 * v38
+    v38 = v12 - v38
+    v38 = v8 * v38
+    v38 = v2 + v38
+    v2 = -1 * v18
+    v10 = v2 * v10
+    v2 = v38 * v23
+    v8 = v9 * v10
+    v8 = v2 + v8
+    v8 = v15 + v8
+    v19 = v24 * v19
+    v15 = v8 * v20
+    v2 = v26 * v19
+    v2 = v15 + v2
+    v2 = v7 - v2
+    v21 = cos(v21)
+    v21 = v21 * 0.49
+    v21 = 0.057 * v21
+    v7 = -1 * v22
+    v7 = v7 * v21
+    v15 = v2 * v27
+    v12 = v28 * v7
+    v12 = v15 + v12
+    v23 = v11 * v23
+    v10 = v17 * v10
+    v10 = v23 + v10
+    v18 = v38 * v18
+    v37 = v9 * v37
+    v37 = v18 + v37
+    v37 = v10 - v37
+    v21 = v27 * v21
+    v10 = v37 * v22
+    v18 = v25 * v21
+    v18 = v10 + v18
+    v18 = v12 - v18
+    v20 = v14 * v20
+    v19 = v16 * v19
+    v19 = v20 + v19
+    v24 = v8 * v24
+    v1 = v26 * v1
+    v1 = v24 + v1
+    v1 = v19 + v1
+    v1 = 0 - v1
+    v1 = v30 * v1
+    v1 = 0 - v1
+    v29 = v1 / v29
+    v18 = v18 * v30
+    v31 = v31 * v29
+    v31 = v18 + v31
+    v22 = v2 * v22
+    v21 = v28 * v21
+    v21 = v22 + v21
+    v27 = v37 * v27
+    v7 = v25 * v7
+    v7 = v27 + v7
+    v7 = v21 + v7
+    v7 = v7 * v30
+    v29 = v32 * v29
+    v29 = v7 + v29
+    return v33, v34, v31, v29, v30
+end
+
+-- Eclipse
+fields[29] = function(t, phase, radius, depth, spin)
+    local v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31, v32, v33, v34, v35
+    -- Emitter
+    v1 = t * 0.33
+    v1 = v1 * spin
+    v1 = phase + v1
+    v2 = cos(v1)
+    v3 = 329 * v2
+    v4 = 0.53 * t
+    v5 = cos(v4)
+    v6 = 257 * spin
+    v7 = v6 * v5
+    v7 = v3 + v7
+    v1 = sin(v1)
+    v3 = 248 * v1
+    v4 = sin(v4)
+    v8 = spin * 229
+    v9 = v8 * v4
+    -- Spatial displacement
+    v10 = 0.005 * v7
+    v11 = 0.008 * v3
+    v12 = 0.65 * t
+    v11 = v10 + v11
+    v12 = v11 + v12
+    v12 = v12 + 20.44
+    v11 = 0.007 * v9
+    v10 = -0.006 * v7
+    v13 = -0.84 * t
+    v14 = 2 * depth
+    v10 = v11 + v10
+    v13 = v10 + v13
+    v14 = v13 + v14
+    v13 = 0.009 * v3
+    v10 = 0.005 * v9
+    v11 = 0.4 * t
+    v10 = v13 + v10
+    v11 = v10 + v11
+    v11 = v11 + 20.44
+    v10 = 0.58 * depth
+    v10 = 0.42 + v10
+    v10 = 3 * v10
+    v13 = sin(v12)
+    v15 = cos(v14)
+    v16 = v13 - v15
+    v16 = v10 * v16
+    v16 = v7 + v16
+    v14 = sin(v14)
+    v7 = cos(v11)
+    v17 = v14 - v7
+    v17 = v10 * v17
+    v17 = v3 + v17
+    v11 = sin(v11)
+    v12 = cos(v12)
+    v3 = v11 - v12
+    v3 = v10 * v3
+    v3 = v9 + v3
+    -- Camera pitch, yaw and roll
+    v9 = 0.29 * t
+    v9 = 20.44 + v9
+    v18 = sin(v9)
+    v18 = 0.095 * v18
+    v19 = 0.33 * t
+    v19 = 20.44 + v19
+    v20 = cos(v19)
+    v20 = 0.11 * v20
+    v21 = 0.49 * t
+    v21 = 20.44 + v21
+    v22 = sin(v21)
+    v22 = 0.057 * v22
+    v22 = -0.14 + v22
+    v23 = cos(v18)
+    v24 = v17 * v23
+    v18 = sin(v18)
+    v25 = v3 * v18
+    v25 = v24 - v25
+    v24 = v17 * v18
+    v26 = v3 * v23
+    v26 = v24 + v26
+    v24 = cos(v20)
+    v27 = v16 * v24
+    v20 = sin(v20)
+    v28 = v26 * v20
+    v28 = v27 - v28
+    v27 = v16 * v20
+    v29 = v26 * v24
+    v29 = v27 + v29
+    v27 = cos(v22)
+    v30 = v28 * v27
+    v22 = sin(v22)
+    v31 = v25 * v22
+    v31 = v30 - v31
+    v30 = v28 * v22
+    v32 = v25 * v27
+    v32 = v30 + v32
+    -- Projection
+    v29 = 1560 - v29
+    v30 = 1560 / v29
+    v33 = v31 * v30
+    v34 = v32 * v30
+    -- Analytic velocity through the projection
+    v35 = 0.33 * spin
+    v1 = -1 * v1
+    v1 = v1 * v35
+    v1 = 329 * v1
+    v4 = -1 * v4
+    v4 = v4 * 0.53
+    v4 = v6 * v4
+    v4 = v1 + v4
+    v1 = 0.005 * v4
+    v35 = v2 * v35
+    v35 = 248 * v35
+    v2 = 0.008 * v35
+    v2 = v1 + v2
+    v2 = v2 + 0.65
+    v12 = v12 * v2
+    v5 = v5 * 0.53
+    v5 = v8 * v5
+    v8 = 0.007 * v5
+    v1 = -0.006 * v4
+    v1 = v8 + v1
+    v1 = v1 + -0.84
+    v14 = -1 * v14
+    v14 = v14 * v1
+    v14 = v12 - v14
+    v14 = v10 * v14
+    v14 = v4 + v14
+    v19 = sin(v19)
+    v19 = -1 * v19
+    v19 = v19 * 0.33
+    v19 = 0.11 * v19
+    v4 = -1 * v20
+    v4 = v4 * v19
+    v12 = v14 * v24
+    v8 = v16 * v4
+    v8 = v12 + v8
+    v1 = v15 * v1
+    v15 = 0.009 * v35
+    v12 = 0.005 * v5
+    v12 = v15 + v12
+    v12 = v12 + 0.4
+    v11 = -1 * v11
+    v11 = v11 * v12
+    v11 = v1 - v11
+    v11 = v10 * v11
+    v11 = v35 + v11
+    v9 = cos(v9)
+    v9 = v9 * 0.29
+    v9 = 0.095 * v9
+    v35 = v23 * v9
+    v1 = v11 * v18
+    v15 = v17 * v35
+    v15 = v1 + v15
+    v12 = v7 * v12
+    v13 = -1 * v13
+    v2 = v13 * v2
+    v2 = v12 - v2
+    v2 = v10 * v2
+    v2 = v5 + v2
+    v5 = -1 * v18
+    v9 = v5 * v9
+    v5 = v2 * v23
+    v10 = v3 * v9
+    v10 = v5 + v10
+    v10 = v15 + v10
+    v19 = v24 * v19
+    v15 = v10 * v20
+    v5 = v26 * v19
+    v5 = v15 + v5
+    v5 = v8 - v5
+    v21 = cos(v21)
+    v21 = v21 * 0.49
+    v21 = 0.057 * v21
+    v8 = -1 * v22
+    v8 = v8 * v21
+    v15 = v5 * v27
+    v12 = v28 * v8
+    v12 = v15 + v12
+    v23 = v11 * v23
+    v9 = v17 * v9
+    v9 = v23 + v9
+    v18 = v2 * v18
+    v35 = v3 * v35
+    v35 = v18 + v35
+    v35 = v9 - v35
+    v21 = v27 * v21
+    v9 = v35 * v22
+    v18 = v25 * v21
+    v18 = v9 + v18
+    v18 = v12 - v18
+    v20 = v14 * v20
+    v19 = v16 * v19
+    v19 = v20 + v19
+    v24 = v10 * v24
+    v4 = v26 * v4
+    v4 = v24 + v4
+    v4 = v19 + v4
+    v4 = 0 - v4
+    v4 = v30 * v4
+    v4 = 0 - v4
+    v29 = v4 / v29
+    v18 = v18 * v30
+    v31 = v31 * v29
+    v31 = v18 + v31
+    v22 = v5 * v22
+    v21 = v28 * v21
+    v21 = v22 + v21
+    v27 = v35 * v27
+    v8 = v25 * v8
+    v8 = v27 + v8
+    v8 = v21 + v8
+    v8 = v8 * v30
+    v29 = v32 * v29
+    v29 = v8 + v29
+    return v33, v34, v31, v29, v30
+end
+
+-- Spindle
+fields[30] = function(t, phase, radius, depth, spin)
+    local v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31, v32, v33, v34
+    -- Emitter
+    v1 = t * 0.51
+    v1 = v1 * spin
+    v1 = phase + v1
+    v2 = sin(phase)
+    v2 = 703 * v2
+    v3 = cos(phase)
+    v1 = 5 * v1
+    v1 = v1 + t
+    v4 = sin(v1)
+    v5 = 255 * v3
+    v6 = v5 * v4
+    v1 = cos(v1)
+    v3 = 364 * v3
+    v7 = v3 * v1
+    -- Spatial displacement
+    v8 = 0.005 * v2
+    v9 = 0.008 * v6
+    v10 = 0.65 * t
+    v9 = v8 + v9
+    v10 = v9 + v10
+    v10 = v10 + 21.17
+    v9 = 0.007 * v7
+    v8 = -0.006 * v2
+    v11 = -0.84 * t
+    v12 = 2 * depth
+    v8 = v9 + v8
+    v11 = v8 + v11
+    v12 = v11 + v12
+    v11 = 0.009 * v6
+    v8 = 0.005 * v7
+    v9 = 0.4 * t
+    v8 = v11 + v8
+    v9 = v8 + v9
+    v9 = v9 + 21.17
+    v8 = 0.58 * depth
+    v8 = 0.42 + v8
+    v8 = 7 * v8
+    v11 = sin(v10)
+    v13 = cos(v12)
+    v14 = v11 - v13
+    v14 = v8 * v14
+    v14 = v2 + v14
+    v12 = sin(v12)
+    v2 = cos(v9)
+    v15 = v12 - v2
+    v15 = v8 * v15
+    v15 = v6 + v15
+    v9 = sin(v9)
+    v10 = cos(v10)
+    v6 = v9 - v10
+    v6 = v8 * v6
+    v6 = v7 + v6
+    -- Camera pitch, yaw and roll
+    v7 = 0.29 * t
+    v7 = 21.17 + v7
+    v16 = sin(v7)
+    v16 = 0.095 * v16
+    v17 = 0.33 * t
+    v17 = 21.17 + v17
+    v18 = cos(v17)
+    v18 = 0.11 * v18
+    v19 = 0.49 * t
+    v19 = 21.17 + v19
+    v20 = sin(v19)
+    v20 = 0.057 * v20
+    v20 = 0.07 + v20
+    v21 = cos(v16)
+    v22 = v15 * v21
+    v16 = sin(v16)
+    v23 = v6 * v16
+    v23 = v22 - v23
+    v22 = v15 * v16
+    v24 = v6 * v21
+    v24 = v22 + v24
+    v22 = cos(v18)
+    v25 = v14 * v22
+    v18 = sin(v18)
+    v26 = v24 * v18
+    v26 = v25 - v26
+    v25 = v14 * v18
+    v27 = v24 * v22
+    v27 = v25 + v27
+    v25 = cos(v20)
+    v28 = v26 * v25
+    v20 = sin(v20)
+    v29 = v23 * v20
+    v29 = v28 - v29
+    v28 = v26 * v20
+    v30 = v23 * v25
+    v30 = v28 + v30
+    -- Projection
+    v27 = 1560 - v27
+    v28 = 1560 / v27
+    v31 = v29 * v28
+    v32 = v30 * v28
+    -- Analytic velocity through the projection
+    v33 = 0.51 * spin
+    v33 = 5 * v33
+    v33 = v33 + 1
+    v1 = v1 * v33
+    v1 = v5 * v1
+    v5 = 0.008 * v1
+    v5 = v5 + 0.65
+    v10 = v10 * v5
+    v4 = -1 * v4
+    v33 = v4 * v33
+    v33 = v3 * v33
+    v3 = 0.007 * v33
+    v3 = v3 + -0.84
+    v12 = -1 * v12
+    v12 = v12 * v3
+    v12 = v10 - v12
+    v12 = v8 * v12
+    v17 = sin(v17)
+    v17 = -1 * v17
+    v17 = v17 * 0.33
+    v17 = 0.11 * v17
+    v10 = -1 * v18
+    v10 = v10 * v17
+    v4 = v12 * v22
+    v34 = v14 * v10
+    v34 = v4 + v34
+    v3 = v13 * v3
+    v13 = 0.009 * v1
+    v4 = 0.005 * v33
+    v4 = v13 + v4
+    v4 = v4 + 0.4
+    v9 = -1 * v9
+    v9 = v9 * v4
+    v9 = v3 - v9
+    v9 = v8 * v9
+    v9 = v1 + v9
+    v7 = cos(v7)
+    v7 = v7 * 0.29
+    v7 = 0.095 * v7
+    v1 = v21 * v7
+    v3 = v9 * v16
+    v13 = v15 * v1
+    v13 = v3 + v13
+    v4 = v2 * v4
+    v11 = -1 * v11
+    v5 = v11 * v5
+    v5 = v4 - v5
+    v5 = v8 * v5
+    v5 = v33 + v5
+    v33 = -1 * v16
+    v7 = v33 * v7
+    v33 = v5 * v21
+    v8 = v6 * v7
+    v8 = v33 + v8
+    v8 = v13 + v8
+    v17 = v22 * v17
+    v13 = v8 * v18
+    v33 = v24 * v17
+    v33 = v13 + v33
+    v33 = v34 - v33
+    v19 = cos(v19)
+    v19 = v19 * 0.49
+    v19 = 0.057 * v19
+    v34 = -1 * v20
+    v34 = v34 * v19
+    v13 = v33 * v25
+    v4 = v26 * v34
+    v4 = v13 + v4
+    v21 = v9 * v21
+    v7 = v15 * v7
+    v7 = v21 + v7
+    v16 = v5 * v16
+    v1 = v6 * v1
+    v1 = v16 + v1
+    v1 = v7 - v1
+    v19 = v25 * v19
+    v7 = v1 * v20
+    v16 = v23 * v19
+    v16 = v7 + v16
+    v16 = v4 - v16
+    v18 = v12 * v18
+    v17 = v14 * v17
+    v17 = v18 + v17
+    v22 = v8 * v22
+    v10 = v24 * v10
+    v10 = v22 + v10
+    v10 = v17 + v10
+    v10 = 0 - v10
+    v10 = v28 * v10
+    v10 = 0 - v10
+    v27 = v10 / v27
+    v16 = v16 * v28
+    v29 = v29 * v27
+    v29 = v16 + v29
+    v20 = v33 * v20
+    v19 = v26 * v19
+    v19 = v20 + v19
+    v25 = v1 * v25
+    v34 = v23 * v34
+    v34 = v25 + v34
+    v34 = v19 + v34
+    v34 = v34 * v28
+    v27 = v30 * v27
+    v27 = v34 + v27
+    return v31, v32, v29, v27, v28
+end
+
+-- Thunder
+fields[31] = function(t, phase, radius, depth, spin)
+    local v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31, v32, v33, v34, v35, v36
+    -- Emitter
+    v1 = t * 0.37
+    v1 = v1 * spin
+    v1 = phase + v1
+    v2 = phase * 2.13
+    v3 = t * 0.54
+    v3 = v2 + v3
+    v2 = cos(v1)
+    v2 = 768 * v2
+    v4 = 5 * v1
+    v5 = sin(v4)
+    v5 = 94 * v5
+    v6 = 17 * v1
+    v7 = cos(v6)
+    v7 = 46 * v7
+    v8 = 41 * v1
+    v9 = sin(v8)
+    v9 = 22 * v9
+    v7 = v5 + v7
+    v9 = v7 + v9
+    v7 = cos(v3)
+    v7 = 251 * v7
+    -- Spatial displacement
+    v5 = 0.005 * v2
+    v10 = 0.008 * v9
+    v11 = 0.65 * t
+    v10 = v5 + v10
+    v11 = v10 + v11
+    v11 = v11 + 21.9
+    v10 = 0.007 * v7
+    v5 = -0.006 * v2
+    v12 = -0.84 * t
+    v13 = 2 * depth
+    v5 = v10 + v5
+    v12 = v5 + v12
+    v13 = v12 + v13
+    v12 = 0.009 * v9
+    v5 = 0.005 * v7
+    v10 = 0.4 * t
+    v5 = v12 + v5
+    v10 = v5 + v10
+    v10 = v10 + 21.9
+    v5 = 0.58 * depth
+    v5 = 0.42 + v5
+    v5 = 20 * v5
+    v12 = sin(v11)
+    v14 = cos(v13)
+    v15 = v12 - v14
+    v15 = v5 * v15
+    v15 = v2 + v15
+    v13 = sin(v13)
+    v2 = cos(v10)
+    v16 = v13 - v2
+    v16 = v5 * v16
+    v16 = v9 + v16
+    v10 = sin(v10)
+    v11 = cos(v11)
+    v9 = v10 - v11
+    v9 = v5 * v9
+    v9 = v7 + v9
+    -- Camera pitch, yaw and roll
+    v7 = 0.29 * t
+    v7 = 21.9 + v7
+    v17 = sin(v7)
+    v17 = 0.095 * v17
+    v18 = 0.33 * t
+    v18 = 21.9 + v18
+    v19 = cos(v18)
+    v19 = 0.11 * v19
+    v20 = 0.49 * t
+    v20 = 21.9 + v20
+    v21 = sin(v20)
+    v21 = 0.057 * v21
+    v21 = -0.1 + v21
+    v22 = cos(v17)
+    v23 = v16 * v22
+    v17 = sin(v17)
+    v24 = v9 * v17
+    v24 = v23 - v24
+    v23 = v16 * v17
+    v25 = v9 * v22
+    v25 = v23 + v25
+    v23 = cos(v19)
+    v26 = v15 * v23
+    v19 = sin(v19)
+    v27 = v25 * v19
+    v27 = v26 - v27
+    v26 = v15 * v19
+    v28 = v25 * v23
+    v28 = v26 + v28
+    v26 = cos(v21)
+    v29 = v27 * v26
+    v21 = sin(v21)
+    v30 = v24 * v21
+    v30 = v29 - v30
+    v29 = v27 * v21
+    v31 = v24 * v26
+    v31 = v29 + v31
+    -- Projection
+    v28 = 1560 - v28
+    v29 = 1560 / v28
+    v32 = v30 * v29
+    v33 = v31 * v29
+    -- Analytic velocity through the projection
+    v34 = 0.37 * spin
+    v1 = sin(v1)
+    v1 = -1 * v1
+    v1 = v1 * v34
+    v1 = 768 * v1
+    v35 = 0.005 * v1
+    v36 = 5 * v34
+    v4 = cos(v4)
+    v36 = v4 * v36
+    v36 = 94 * v36
+    v4 = 17 * v34
+    v6 = sin(v6)
+    v6 = -1 * v6
+    v4 = v6 * v4
+    v4 = 46 * v4
+    v4 = v36 + v4
+    v34 = 41 * v34
+    v8 = cos(v8)
+    v34 = v8 * v34
+    v34 = 22 * v34
+    v34 = v4 + v34
+    v4 = 0.008 * v34
+    v4 = v35 + v4
+    v4 = v4 + 0.65
+    v11 = v11 * v4
+    v3 = sin(v3)
+    v3 = -1 * v3
+    v3 = v3 * 0.54
+    v3 = 251 * v3
+    v35 = 0.007 * v3
+    v8 = -0.006 * v1
+    v8 = v35 + v8
+    v8 = v8 + -0.84
+    v13 = -1 * v13
+    v13 = v13 * v8
+    v13 = v11 - v13
+    v13 = v5 * v13
+    v13 = v1 + v13
+    v18 = sin(v18)
+    v18 = -1 * v18
+    v18 = v18 * 0.33
+    v18 = 0.11 * v18
+    v1 = -1 * v19
+    v1 = v1 * v18
+    v11 = v13 * v23
+    v35 = v15 * v1
+    v35 = v11 + v35
+    v8 = v14 * v8
+    v14 = 0.009 * v34
+    v11 = 0.005 * v3
+    v11 = v14 + v11
+    v11 = v11 + 0.4
+    v10 = -1 * v10
+    v10 = v10 * v11
+    v10 = v8 - v10
+    v10 = v5 * v10
+    v10 = v34 + v10
+    v7 = cos(v7)
+    v7 = v7 * 0.29
+    v7 = 0.095 * v7
+    v34 = v22 * v7
+    v8 = v10 * v17
+    v14 = v16 * v34
+    v14 = v8 + v14
+    v11 = v2 * v11
+    v12 = -1 * v12
+    v4 = v12 * v4
+    v4 = v11 - v4
+    v4 = v5 * v4
+    v4 = v3 + v4
+    v3 = -1 * v17
+    v7 = v3 * v7
+    v3 = v4 * v22
+    v5 = v9 * v7
+    v5 = v3 + v5
+    v5 = v14 + v5
+    v18 = v23 * v18
+    v14 = v5 * v19
+    v3 = v25 * v18
+    v3 = v14 + v3
+    v3 = v35 - v3
+    v20 = cos(v20)
+    v20 = v20 * 0.49
+    v20 = 0.057 * v20
+    v35 = -1 * v21
+    v35 = v35 * v20
+    v14 = v3 * v26
+    v11 = v27 * v35
+    v11 = v14 + v11
+    v22 = v10 * v22
+    v7 = v16 * v7
+    v7 = v22 + v7
+    v17 = v4 * v17
+    v34 = v9 * v34
+    v34 = v17 + v34
+    v34 = v7 - v34
+    v20 = v26 * v20
+    v7 = v34 * v21
+    v17 = v24 * v20
+    v17 = v7 + v17
+    v17 = v11 - v17
+    v19 = v13 * v19
+    v18 = v15 * v18
+    v18 = v19 + v18
+    v23 = v5 * v23
+    v1 = v25 * v1
+    v1 = v23 + v1
+    v1 = v18 + v1
+    v1 = 0 - v1
+    v1 = v29 * v1
+    v1 = 0 - v1
+    v28 = v1 / v28
+    v17 = v17 * v29
+    v30 = v30 * v28
+    v30 = v17 + v30
+    v21 = v3 * v21
+    v20 = v27 * v20
+    v20 = v21 + v20
+    v26 = v34 * v26
+    v35 = v24 * v35
+    v35 = v26 + v35
+    v35 = v20 + v35
+    v35 = v35 * v29
+    v28 = v31 * v28
+    v28 = v35 + v28
+    return v32, v33, v30, v28, v29
+end
+
+-- Butterfly
+fields[32] = function(t, phase, radius, depth, spin)
+    local v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31, v32, v33, v34, v35, v36, v37
+    -- Emitter
+    v1 = t * 0.32
+    v1 = v1 * spin
+    v1 = phase + v1
+    v2 = 4 * v1
+    v3 = cos(v2)
+    v3 = -0.6 * v3
+    v4 = sin(t)
+    v4 = 0.22 * v4
+    v3 = 1 + v3
+    v4 = v3 + v4
+    v3 = sin(v1)
+    v5 = 505 * v3
+    v6 = v5 * v4
+    v7 = cos(v1)
+    v8 = 225 * v7
+    v9 = v8 * v4
+    v1 = 2 * v1
+    v10 = sin(v1)
+    v10 = 245 * v10
+    -- Spatial displacement
+    v11 = 0.005 * v6
+    v12 = 0.008 * v9
+    v13 = 0.65 * t
+    v12 = v11 + v12
+    v13 = v12 + v13
+    v13 = v13 + 22.63
+    v12 = 0.007 * v10
+    v11 = -0.006 * v6
+    v14 = -0.84 * t
+    v15 = 2 * depth
+    v11 = v12 + v11
+    v14 = v11 + v14
+    v15 = v14 + v15
+    v14 = 0.009 * v9
+    v11 = 0.005 * v10
+    v12 = 0.4 * t
+    v11 = v14 + v11
+    v12 = v11 + v12
+    v12 = v12 + 22.63
+    v11 = 0.58 * depth
+    v11 = 0.42 + v11
+    v11 = 4 * v11
+    v14 = sin(v13)
+    v16 = cos(v15)
+    v17 = v14 - v16
+    v17 = v11 * v17
+    v17 = v6 + v17
+    v15 = sin(v15)
+    v6 = cos(v12)
+    v18 = v15 - v6
+    v18 = v11 * v18
+    v18 = v9 + v18
+    v12 = sin(v12)
+    v13 = cos(v13)
+    v9 = v12 - v13
+    v9 = v11 * v9
+    v9 = v10 + v9
+    -- Camera pitch, yaw and roll
+    v10 = 0.29 * t
+    v10 = 22.63 + v10
+    v19 = sin(v10)
+    v19 = 0.095 * v19
+    v20 = 0.33 * t
+    v20 = 22.63 + v20
+    v21 = cos(v20)
+    v21 = 0.11 * v21
+    v22 = 0.49 * t
+    v22 = 22.63 + v22
+    v23 = sin(v22)
+    v23 = 0.057 * v23
+    v23 = -0.02 + v23
+    v24 = cos(v19)
+    v25 = v18 * v24
+    v19 = sin(v19)
+    v26 = v9 * v19
+    v26 = v25 - v26
+    v25 = v18 * v19
+    v27 = v9 * v24
+    v27 = v25 + v27
+    v25 = cos(v21)
+    v28 = v17 * v25
+    v21 = sin(v21)
+    v29 = v27 * v21
+    v29 = v28 - v29
+    v28 = v17 * v21
+    v30 = v27 * v25
+    v30 = v28 + v30
+    v28 = cos(v23)
+    v31 = v29 * v28
+    v23 = sin(v23)
+    v32 = v26 * v23
+    v32 = v31 - v32
+    v31 = v29 * v23
+    v33 = v26 * v28
+    v33 = v31 + v33
+    -- Projection
+    v30 = 1560 - v30
+    v31 = 1560 / v30
+    v34 = v32 * v31
+    v35 = v33 * v31
+    -- Analytic velocity through the projection
+    v36 = 0.32 * spin
+    v7 = v7 * v36
+    v7 = 505 * v7
+    v37 = 4 * v36
+    v2 = sin(v2)
+    v2 = -1 * v2
+    v37 = v2 * v37
+    v37 = -0.6 * v37
+    v2 = cos(t)
+    v2 = 0.22 * v2
+    v2 = v37 + v2
+    v7 = v7 * v4
+    v5 = v5 * v2
+    v5 = v7 + v5
+    v7 = 0.005 * v5
+    v3 = -1 * v3
+    v3 = v3 * v36
+    v3 = 225 * v3
+    v4 = v3 * v4
+    v2 = v8 * v2
+    v2 = v4 + v2
+    v4 = 0.008 * v2
+    v4 = v7 + v4
+    v4 = v4 + 0.65
+    v13 = v13 * v4
+    v36 = 2 * v36
+    v1 = cos(v1)
+    v36 = v1 * v36
+    v36 = 245 * v36
+    v1 = 0.007 * v36
+    v7 = -0.006 * v5
+    v7 = v1 + v7
+    v7 = v7 + -0.84
+    v15 = -1 * v15
+    v15 = v15 * v7
+    v15 = v13 - v15
+    v15 = v11 * v15
+    v15 = v5 + v15
+    v20 = sin(v20)
+    v20 = -1 * v20
+    v20 = v20 * 0.33
+    v20 = 0.11 * v20
+    v5 = -1 * v21
+    v5 = v5 * v20
+    v13 = v15 * v25
+    v1 = v17 * v5
+    v1 = v13 + v1
+    v7 = v16 * v7
+    v16 = 0.009 * v2
+    v13 = 0.005 * v36
+    v13 = v16 + v13
+    v13 = v13 + 0.4
+    v12 = -1 * v12
+    v12 = v12 * v13
+    v12 = v7 - v12
+    v12 = v11 * v12
+    v12 = v2 + v12
+    v10 = cos(v10)
+    v10 = v10 * 0.29
+    v10 = 0.095 * v10
+    v2 = v24 * v10
+    v7 = v12 * v19
+    v16 = v18 * v2
+    v16 = v7 + v16
+    v13 = v6 * v13
+    v14 = -1 * v14
+    v4 = v14 * v4
+    v4 = v13 - v4
+    v4 = v11 * v4
+    v4 = v36 + v4
+    v36 = -1 * v19
+    v10 = v36 * v10
+    v36 = v4 * v24
+    v11 = v9 * v10
+    v11 = v36 + v11
+    v11 = v16 + v11
+    v20 = v25 * v20
+    v16 = v11 * v21
+    v36 = v27 * v20
+    v36 = v16 + v36
+    v36 = v1 - v36
+    v22 = cos(v22)
+    v22 = v22 * 0.49
+    v22 = 0.057 * v22
+    v1 = -1 * v23
+    v1 = v1 * v22
+    v16 = v36 * v28
+    v13 = v29 * v1
+    v13 = v16 + v13
+    v24 = v12 * v24
+    v10 = v18 * v10
+    v10 = v24 + v10
+    v19 = v4 * v19
+    v2 = v9 * v2
+    v2 = v19 + v2
+    v2 = v10 - v2
+    v22 = v28 * v22
+    v10 = v2 * v23
+    v19 = v26 * v22
+    v19 = v10 + v19
+    v19 = v13 - v19
+    v21 = v15 * v21
+    v20 = v17 * v20
+    v20 = v21 + v20
+    v25 = v11 * v25
+    v5 = v27 * v5
+    v5 = v25 + v5
+    v5 = v20 + v5
+    v5 = 0 - v5
+    v5 = v31 * v5
+    v5 = 0 - v5
+    v30 = v5 / v30
+    v19 = v19 * v31
+    v32 = v32 * v30
+    v32 = v19 + v32
+    v23 = v36 * v23
+    v22 = v29 * v22
+    v22 = v23 + v22
+    v28 = v2 * v28
+    v1 = v26 * v1
+    v1 = v28 + v1
+    v1 = v22 + v1
+    v1 = v1 * v31
+    v30 = v33 * v30
+    v30 = v1 + v30
+    return v34, v35, v32, v30, v31
+end
+
+-- Radiant
+fields[33] = function(t, phase, radius, depth, spin)
+    local v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31, v32, v33, v34, v35, v36, v37
+    -- Emitter
+    v1 = t * 0.37
+    v1 = v1 * spin
+    v1 = phase + v1
+    v2 = 16 * v1
+    v2 = v2 + t
+    v3 = cos(v2)
+    v3 = 0.28 * v3
+    v3 = 1 + v3
+    v4 = cos(v1)
+    v5 = 600 * v3
+    v6 = v5 * v4
+    v7 = sin(v1)
+    v3 = 229 * v3
+    v8 = v3 * v7
+    v1 = 3 * v1
+    v9 = sin(v1)
+    v9 = 355 * v9
+    -- Spatial displacement
+    v10 = 0.005 * v6
+    v11 = 0.008 * v8
+    v12 = 0.65 * t
+    v11 = v10 + v11
+    v12 = v11 + v12
+    v12 = v12 + 23.36
+    v11 = 0.007 * v9
+    v10 = -0.006 * v6
+    v13 = -0.84 * t
+    v14 = 2 * depth
+    v10 = v11 + v10
+    v13 = v10 + v13
+    v14 = v13 + v14
+    v13 = 0.009 * v8
+    v10 = 0.005 * v9
+    v11 = 0.4 * t
+    v10 = v13 + v10
+    v11 = v10 + v11
+    v11 = v11 + 23.36
+    v10 = 0.58 * depth
+    v10 = 0.42 + v10
+    v10 = 8 * v10
+    v13 = sin(v12)
+    v15 = cos(v14)
+    v16 = v13 - v15
+    v16 = v10 * v16
+    v16 = v6 + v16
+    v14 = sin(v14)
+    v6 = cos(v11)
+    v17 = v14 - v6
+    v17 = v10 * v17
+    v17 = v8 + v17
+    v11 = sin(v11)
+    v12 = cos(v12)
+    v8 = v11 - v12
+    v8 = v10 * v8
+    v8 = v9 + v8
+    -- Camera pitch, yaw and roll
+    v9 = 0.29 * t
+    v9 = 23.36 + v9
+    v18 = sin(v9)
+    v18 = 0.095 * v18
+    v19 = 0.33 * t
+    v19 = 23.36 + v19
+    v20 = cos(v19)
+    v20 = 0.11 * v20
+    v21 = 0.49 * t
+    v21 = 23.36 + v21
+    v22 = sin(v21)
+    v22 = 0.057 * v22
+    v22 = -0.08 + v22
+    v23 = cos(v18)
+    v24 = v17 * v23
+    v18 = sin(v18)
+    v25 = v8 * v18
+    v25 = v24 - v25
+    v24 = v17 * v18
+    v26 = v8 * v23
+    v26 = v24 + v26
+    v24 = cos(v20)
+    v27 = v16 * v24
+    v20 = sin(v20)
+    v28 = v26 * v20
+    v28 = v27 - v28
+    v27 = v16 * v20
+    v29 = v26 * v24
+    v29 = v27 + v29
+    v27 = cos(v22)
+    v30 = v28 * v27
+    v22 = sin(v22)
+    v31 = v25 * v22
+    v31 = v30 - v31
+    v30 = v28 * v22
+    v32 = v25 * v27
+    v32 = v30 + v32
+    -- Projection
+    v29 = 1560 - v29
+    v30 = 1560 / v29
+    v33 = v31 * v30
+    v34 = v32 * v30
+    -- Analytic velocity through the projection
+    v35 = 0.37 * spin
+    v36 = 16 * v35
+    v36 = v36 + 1
+    v2 = sin(v2)
+    v2 = -1 * v2
+    v36 = v2 * v36
+    v36 = 0.28 * v36
+    v2 = 600 * v36
+    v37 = -1 * v7
+    v37 = v37 * v35
+    v2 = v2 * v4
+    v37 = v5 * v37
+    v37 = v2 + v37
+    v2 = 0.005 * v37
+    v36 = 229 * v36
+    v4 = v4 * v35
+    v7 = v36 * v7
+    v4 = v3 * v4
+    v4 = v7 + v4
+    v7 = 0.008 * v4
+    v7 = v2 + v7
+    v7 = v7 + 0.65
+    v12 = v12 * v7
+    v35 = 3 * v35
+    v1 = cos(v1)
+    v35 = v1 * v35
+    v35 = 355 * v35
+    v1 = 0.007 * v35
+    v2 = -0.006 * v37
+    v2 = v1 + v2
+    v2 = v2 + -0.84
+    v14 = -1 * v14
+    v14 = v14 * v2
+    v14 = v12 - v14
+    v14 = v10 * v14
+    v14 = v37 + v14
+    v19 = sin(v19)
+    v19 = -1 * v19
+    v19 = v19 * 0.33
+    v19 = 0.11 * v19
+    v37 = -1 * v20
+    v37 = v37 * v19
+    v12 = v14 * v24
+    v1 = v16 * v37
+    v1 = v12 + v1
+    v2 = v15 * v2
+    v15 = 0.009 * v4
+    v12 = 0.005 * v35
+    v12 = v15 + v12
+    v12 = v12 + 0.4
+    v11 = -1 * v11
+    v11 = v11 * v12
+    v11 = v2 - v11
+    v11 = v10 * v11
+    v11 = v4 + v11
+    v9 = cos(v9)
+    v9 = v9 * 0.29
+    v9 = 0.095 * v9
+    v4 = v23 * v9
+    v2 = v11 * v18
+    v15 = v17 * v4
+    v15 = v2 + v15
+    v12 = v6 * v12
+    v13 = -1 * v13
+    v7 = v13 * v7
+    v7 = v12 - v7
+    v7 = v10 * v7
+    v7 = v35 + v7
+    v35 = -1 * v18
+    v9 = v35 * v9
+    v35 = v7 * v23
+    v10 = v8 * v9
+    v10 = v35 + v10
+    v10 = v15 + v10
+    v19 = v24 * v19
+    v15 = v10 * v20
+    v35 = v26 * v19
+    v35 = v15 + v35
+    v35 = v1 - v35
+    v21 = cos(v21)
+    v21 = v21 * 0.49
+    v21 = 0.057 * v21
+    v1 = -1 * v22
+    v1 = v1 * v21
+    v15 = v35 * v27
+    v12 = v28 * v1
+    v12 = v15 + v12
+    v23 = v11 * v23
+    v9 = v17 * v9
+    v9 = v23 + v9
+    v18 = v7 * v18
+    v4 = v8 * v4
+    v4 = v18 + v4
+    v4 = v9 - v4
+    v21 = v27 * v21
+    v9 = v4 * v22
+    v18 = v25 * v21
+    v18 = v9 + v18
+    v18 = v12 - v18
+    v20 = v14 * v20
+    v19 = v16 * v19
+    v19 = v20 + v19
+    v24 = v10 * v24
+    v37 = v26 * v37
+    v37 = v24 + v37
+    v37 = v19 + v37
+    v37 = 0 - v37
+    v37 = v30 * v37
+    v37 = 0 - v37
+    v29 = v37 / v29
+    v18 = v18 * v30
+    v31 = v31 * v29
+    v31 = v18 + v31
+    v22 = v35 * v22
+    v21 = v28 * v21
+    v21 = v22 + v21
+    v27 = v4 * v27
+    v1 = v25 * v1
+    v1 = v27 + v1
+    v1 = v21 + v1
+    v1 = v1 * v30
+    v29 = v32 * v29
+    v29 = v1 + v29
+    return v33, v34, v31, v29, v30
+end
+
+-- Pulse
+fields[34] = function(t, phase, radius, depth, spin)
+    local v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31, v32, v33, v34, v35, v36
+    -- Emitter
+    v1 = t * 0.47
+    v1 = v1 * spin
+    v1 = phase + v1
+    v2 = phase * 2.13
+    v3 = t * 0.54
+    v3 = v2 + v3
+    v2 = cos(v1)
+    v4 = 549 * v2
+    v1 = sin(v1)
+    v5 = t + v3
+    v6 = cos(v5)
+    v7 = 285 * v1
+    v8 = v7 * v6
+    v9 = sin(v3)
+    v9 = 300 * v9
+    -- Spatial displacement
+    v10 = 0.005 * v4
+    v11 = 0.008 * v8
+    v12 = 0.65 * t
+    v11 = v10 + v11
+    v12 = v11 + v12
+    v12 = v12 + 24.09
+    v11 = 0.007 * v9
+    v10 = -0.006 * v4
+    v13 = -0.84 * t
+    v14 = 2 * depth
+    v10 = v11 + v10
+    v13 = v10 + v13
+    v14 = v13 + v14
+    v13 = 0.009 * v8
+    v10 = 0.005 * v9
+    v11 = 0.4 * t
+    v10 = v13 + v10
+    v11 = v10 + v11
+    v11 = v11 + 24.09
+    v10 = 0.58 * depth
+    v10 = 0.42 + v10
+    v10 = 14 * v10
+    v13 = sin(v12)
+    v15 = cos(v14)
+    v16 = v13 - v15
+    v16 = v10 * v16
+    v16 = v4 + v16
+    v14 = sin(v14)
+    v4 = cos(v11)
+    v17 = v14 - v4
+    v17 = v10 * v17
+    v17 = v8 + v17
+    v11 = sin(v11)
+    v12 = cos(v12)
+    v8 = v11 - v12
+    v8 = v10 * v8
+    v8 = v9 + v8
+    -- Camera pitch, yaw and roll
+    v9 = 0.29 * t
+    v9 = 24.09 + v9
+    v18 = sin(v9)
+    v18 = 0.095 * v18
+    v19 = 0.33 * t
+    v19 = 24.09 + v19
+    v20 = cos(v19)
+    v20 = 0.11 * v20
+    v21 = 0.49 * t
+    v21 = 24.09 + v21
+    v22 = sin(v21)
+    v22 = 0.057 * v22
+    v22 = -0.21 + v22
+    v23 = cos(v18)
+    v24 = v17 * v23
+    v18 = sin(v18)
+    v25 = v8 * v18
+    v25 = v24 - v25
+    v24 = v17 * v18
+    v26 = v8 * v23
+    v26 = v24 + v26
+    v24 = cos(v20)
+    v27 = v16 * v24
+    v20 = sin(v20)
+    v28 = v26 * v20
+    v28 = v27 - v28
+    v27 = v16 * v20
+    v29 = v26 * v24
+    v29 = v27 + v29
+    v27 = cos(v22)
+    v30 = v28 * v27
+    v22 = sin(v22)
+    v31 = v25 * v22
+    v31 = v30 - v31
+    v30 = v28 * v22
+    v32 = v25 * v27
+    v32 = v30 + v32
+    -- Projection
+    v29 = 1560 - v29
+    v30 = 1560 / v29
+    v33 = v31 * v30
+    v34 = v32 * v30
+    -- Analytic velocity through the projection
+    v35 = 0.47 * spin
+    v1 = -1 * v1
+    v1 = v1 * v35
+    v1 = 549 * v1
+    v36 = 0.005 * v1
+    v35 = v2 * v35
+    v35 = 285 * v35
+    v5 = sin(v5)
+    v5 = -1 * v5
+    v5 = v5 * 1.54
+    v6 = v35 * v6
+    v5 = v7 * v5
+    v5 = v6 + v5
+    v6 = 0.008 * v5
+    v6 = v36 + v6
+    v6 = v6 + 0.65
+    v12 = v12 * v6
+    v3 = cos(v3)
+    v3 = v3 * 0.54
+    v3 = 300 * v3
+    v36 = 0.007 * v3
+    v7 = -0.006 * v1
+    v7 = v36 + v7
+    v7 = v7 + -0.84
+    v14 = -1 * v14
+    v14 = v14 * v7
+    v14 = v12 - v14
+    v14 = v10 * v14
+    v14 = v1 + v14
+    v19 = sin(v19)
+    v19 = -1 * v19
+    v19 = v19 * 0.33
+    v19 = 0.11 * v19
+    v1 = -1 * v20
+    v1 = v1 * v19
+    v12 = v14 * v24
+    v36 = v16 * v1
+    v36 = v12 + v36
+    v7 = v15 * v7
+    v15 = 0.009 * v5
+    v12 = 0.005 * v3
+    v12 = v15 + v12
+    v12 = v12 + 0.4
+    v11 = -1 * v11
+    v11 = v11 * v12
+    v11 = v7 - v11
+    v11 = v10 * v11
+    v11 = v5 + v11
+    v9 = cos(v9)
+    v9 = v9 * 0.29
+    v9 = 0.095 * v9
+    v5 = v23 * v9
+    v7 = v11 * v18
+    v15 = v17 * v5
+    v15 = v7 + v15
+    v12 = v4 * v12
+    v13 = -1 * v13
+    v6 = v13 * v6
+    v6 = v12 - v6
+    v6 = v10 * v6
+    v6 = v3 + v6
+    v3 = -1 * v18
+    v9 = v3 * v9
+    v3 = v6 * v23
+    v10 = v8 * v9
+    v10 = v3 + v10
+    v10 = v15 + v10
+    v19 = v24 * v19
+    v15 = v10 * v20
+    v3 = v26 * v19
+    v3 = v15 + v3
+    v3 = v36 - v3
+    v21 = cos(v21)
+    v21 = v21 * 0.49
+    v21 = 0.057 * v21
+    v36 = -1 * v22
+    v36 = v36 * v21
+    v15 = v3 * v27
+    v12 = v28 * v36
+    v12 = v15 + v12
+    v23 = v11 * v23
+    v9 = v17 * v9
+    v9 = v23 + v9
+    v18 = v6 * v18
+    v5 = v8 * v5
+    v5 = v18 + v5
+    v5 = v9 - v5
+    v21 = v27 * v21
+    v9 = v5 * v22
+    v18 = v25 * v21
+    v18 = v9 + v18
+    v18 = v12 - v18
+    v20 = v14 * v20
+    v19 = v16 * v19
+    v19 = v20 + v19
+    v24 = v10 * v24
+    v1 = v26 * v1
+    v1 = v24 + v1
+    v1 = v19 + v1
+    v1 = 0 - v1
+    v1 = v30 * v1
+    v1 = 0 - v1
+    v29 = v1 / v29
+    v18 = v18 * v30
+    v31 = v31 * v29
+    v31 = v18 + v31
+    v22 = v3 * v22
+    v21 = v28 * v21
+    v21 = v22 + v21
+    v27 = v5 * v27
+    v36 = v25 * v36
+    v36 = v27 + v36
+    v36 = v21 + v36
+    v36 = v36 * v30
+    v29 = v32 * v29
+    v29 = v36 + v29
+    return v33, v34, v31, v29, v30
+end
+
+-- Sundial
+fields[35] = function(t, phase, radius, depth, spin)
+    local v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31, v32, v33, v34
+    -- Emitter
+    v1 = t * 0.13
+    v1 = v1 * spin
+    v1 = phase + v1
+    v2 = cos(v1)
+    v3 = 734 * v2
+    v3 = v3 * radius
+    v1 = sin(v1)
+    v4 = 404 * v1
+    v4 = v4 * radius
+    v5 = t + depth
+    v6 = sin(v5)
+    v6 = 379 * v6
+    -- Spatial displacement
+    v7 = 0.005 * v3
+    v8 = 0.008 * v4
+    v9 = 0.65 * t
+    v8 = v7 + v8
+    v9 = v8 + v9
+    v9 = v9 + 24.82
+    v8 = 0.007 * v6
+    v7 = -0.006 * v3
+    v10 = -0.84 * t
+    v11 = 2 * depth
+    v7 = v8 + v7
+    v10 = v7 + v10
+    v11 = v10 + v11
+    v10 = 0.009 * v4
+    v7 = 0.005 * v6
+    v8 = 0.4 * t
+    v7 = v10 + v7
+    v8 = v7 + v8
+    v8 = v8 + 24.82
+    v7 = 0.58 * depth
+    v7 = 0.42 + v7
+    v7 = 5 * v7
+    v10 = sin(v9)
+    v12 = cos(v11)
+    v13 = v10 - v12
+    v13 = v7 * v13
+    v13 = v3 + v13
+    v11 = sin(v11)
+    v3 = cos(v8)
+    v14 = v11 - v3
+    v14 = v7 * v14
+    v14 = v4 + v14
+    v8 = sin(v8)
+    v9 = cos(v9)
+    v4 = v8 - v9
+    v4 = v7 * v4
+    v4 = v6 + v4
+    -- Camera pitch, yaw and roll
+    v6 = 0.29 * t
+    v6 = 24.82 + v6
+    v15 = sin(v6)
+    v15 = 0.095 * v15
+    v16 = 0.33 * t
+    v16 = 24.82 + v16
+    v17 = cos(v16)
+    v17 = 0.11 * v17
+    v18 = 0.49 * t
+    v18 = 24.82 + v18
+    v19 = sin(v18)
+    v19 = 0.057 * v19
+    v19 = -0.08 + v19
+    v20 = cos(v15)
+    v21 = v14 * v20
+    v15 = sin(v15)
+    v22 = v4 * v15
+    v22 = v21 - v22
+    v21 = v14 * v15
+    v23 = v4 * v20
+    v23 = v21 + v23
+    v21 = cos(v17)
+    v24 = v13 * v21
+    v17 = sin(v17)
+    v25 = v23 * v17
+    v25 = v24 - v25
+    v24 = v13 * v17
+    v26 = v23 * v21
+    v26 = v24 + v26
+    v24 = cos(v19)
+    v27 = v25 * v24
+    v19 = sin(v19)
+    v28 = v22 * v19
+    v28 = v27 - v28
+    v27 = v25 * v19
+    v29 = v22 * v24
+    v29 = v27 + v29
+    -- Projection
+    v26 = 1560 - v26
+    v27 = 1560 / v26
+    v30 = v28 * v27
+    v31 = v29 * v27
+    -- Analytic velocity through the projection
+    v32 = 0.13 * spin
+    v1 = -1 * v1
+    v1 = v1 * v32
+    v1 = 734 * v1
+    v1 = v1 * radius
+    v33 = 0.005 * v1
+    v32 = v2 * v32
+    v32 = 404 * v32
+    v32 = v32 * radius
+    v2 = 0.008 * v32
+    v2 = v33 + v2
+    v2 = v2 + 0.65
+    v9 = v9 * v2
+    v5 = cos(v5)
+    v5 = 379 * v5
+    v33 = 0.007 * v5
+    v34 = -0.006 * v1
+    v34 = v33 + v34
+    v34 = v34 + -0.84
+    v11 = -1 * v11
+    v11 = v11 * v34
+    v11 = v9 - v11
+    v11 = v7 * v11
+    v11 = v1 + v11
+    v16 = sin(v16)
+    v16 = -1 * v16
+    v16 = v16 * 0.33
+    v16 = 0.11 * v16
+    v1 = -1 * v17
+    v1 = v1 * v16
+    v9 = v11 * v21
+    v33 = v13 * v1
+    v33 = v9 + v33
+    v34 = v12 * v34
+    v12 = 0.009 * v32
+    v9 = 0.005 * v5
+    v9 = v12 + v9
+    v9 = v9 + 0.4
+    v8 = -1 * v8
+    v8 = v8 * v9
+    v8 = v34 - v8
+    v8 = v7 * v8
+    v8 = v32 + v8
+    v6 = cos(v6)
+    v6 = v6 * 0.29
+    v6 = 0.095 * v6
+    v32 = v20 * v6
+    v34 = v8 * v15
+    v12 = v14 * v32
+    v12 = v34 + v12
+    v9 = v3 * v9
+    v10 = -1 * v10
+    v2 = v10 * v2
+    v2 = v9 - v2
+    v2 = v7 * v2
+    v2 = v5 + v2
+    v5 = -1 * v15
+    v6 = v5 * v6
+    v5 = v2 * v20
+    v7 = v4 * v6
+    v7 = v5 + v7
+    v7 = v12 + v7
+    v16 = v21 * v16
+    v12 = v7 * v17
+    v5 = v23 * v16
+    v5 = v12 + v5
+    v5 = v33 - v5
+    v18 = cos(v18)
+    v18 = v18 * 0.49
+    v18 = 0.057 * v18
+    v33 = -1 * v19
+    v33 = v33 * v18
+    v12 = v5 * v24
+    v9 = v25 * v33
+    v9 = v12 + v9
+    v20 = v8 * v20
+    v6 = v14 * v6
+    v6 = v20 + v6
+    v15 = v2 * v15
+    v32 = v4 * v32
+    v32 = v15 + v32
+    v32 = v6 - v32
+    v18 = v24 * v18
+    v6 = v32 * v19
+    v15 = v22 * v18
+    v15 = v6 + v15
+    v15 = v9 - v15
+    v17 = v11 * v17
+    v16 = v13 * v16
+    v16 = v17 + v16
+    v21 = v7 * v21
+    v1 = v23 * v1
+    v1 = v21 + v1
+    v1 = v16 + v1
+    v1 = 0 - v1
+    v1 = v27 * v1
+    v1 = 0 - v1
+    v26 = v1 / v26
+    v15 = v15 * v27
+    v28 = v28 * v26
+    v28 = v15 + v28
+    v19 = v5 * v19
+    v18 = v25 * v18
+    v18 = v19 + v18
+    v24 = v32 * v24
+    v33 = v22 * v33
+    v33 = v24 + v33
+    v33 = v18 + v33
+    v33 = v33 * v27
+    v26 = v29 * v26
+    v26 = v33 + v26
+    return v30, v31, v28, v26, v27
+end
+
+-- Crossfire
+fields[36] = function(t, phase, radius, depth, spin)
+    local v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31, v32, v33, v34
+    -- Emitter
+    v1 = t * 0.33
+    v1 = v1 * spin
+    v1 = phase + v1
+    v2 = phase * 2.13
+    v3 = t * 0.54
+    v3 = v2 + v3
+    v2 = cos(v1)
+    v4 = 822 * v2
+    v5 = 344 * v2
+    v5 = v5 * spin
+    v6 = sin(v3)
+    v6 = 34 * v6
+    v6 = v5 + v6
+    v1 = sin(v1)
+    v5 = 228 * v1
+    -- Spatial displacement
+    v7 = 0.005 * v4
+    v8 = 0.008 * v6
+    v9 = 0.65 * t
+    v8 = v7 + v8
+    v9 = v8 + v9
+    v9 = v9 + 25.55
+    v8 = 0.007 * v5
+    v7 = -0.006 * v4
+    v10 = -0.84 * t
+    v11 = 2 * depth
+    v7 = v8 + v7
+    v10 = v7 + v10
+    v11 = v10 + v11
+    v10 = 0.009 * v6
+    v7 = 0.005 * v5
+    v8 = 0.4 * t
+    v7 = v10 + v7
+    v8 = v7 + v8
+    v8 = v8 + 25.55
+    v7 = 0.58 * depth
+    v7 = 0.42 + v7
+    v7 = 7 * v7
+    v10 = sin(v9)
+    v12 = cos(v11)
+    v13 = v10 - v12
+    v13 = v7 * v13
+    v13 = v4 + v13
+    v11 = sin(v11)
+    v4 = cos(v8)
+    v14 = v11 - v4
+    v14 = v7 * v14
+    v14 = v6 + v14
+    v8 = sin(v8)
+    v9 = cos(v9)
+    v6 = v8 - v9
+    v6 = v7 * v6
+    v6 = v5 + v6
+    -- Camera pitch, yaw and roll
+    v5 = 0.29 * t
+    v5 = 25.55 + v5
+    v15 = sin(v5)
+    v15 = 0.095 * v15
+    v16 = 0.33 * t
+    v16 = 25.55 + v16
+    v17 = cos(v16)
+    v17 = 0.11 * v17
+    v18 = 0.49 * t
+    v18 = 25.55 + v18
+    v19 = sin(v18)
+    v19 = 0.057 * v19
+    v20 = cos(v15)
+    v21 = v14 * v20
+    v15 = sin(v15)
+    v22 = v6 * v15
+    v22 = v21 - v22
+    v21 = v14 * v15
+    v23 = v6 * v20
+    v23 = v21 + v23
+    v21 = cos(v17)
+    v24 = v13 * v21
+    v17 = sin(v17)
+    v25 = v23 * v17
+    v25 = v24 - v25
+    v24 = v13 * v17
+    v26 = v23 * v21
+    v26 = v24 + v26
+    v24 = cos(v19)
+    v27 = v25 * v24
+    v19 = sin(v19)
+    v28 = v22 * v19
+    v28 = v27 - v28
+    v27 = v25 * v19
+    v29 = v22 * v24
+    v29 = v27 + v29
+    -- Projection
+    v26 = 1560 - v26
+    v27 = 1560 / v26
+    v30 = v28 * v27
+    v31 = v29 * v27
+    -- Analytic velocity through the projection
+    v32 = 0.33 * spin
+    v1 = -1 * v1
+    v1 = v1 * v32
+    v33 = 822 * v1
+    v34 = 0.005 * v33
+    v1 = 344 * v1
+    v1 = v1 * spin
+    v3 = cos(v3)
+    v3 = v3 * 0.54
+    v3 = 34 * v3
+    v3 = v1 + v3
+    v1 = 0.008 * v3
+    v1 = v34 + v1
+    v1 = v1 + 0.65
+    v9 = v9 * v1
+    v32 = v2 * v32
+    v32 = 228 * v32
+    v2 = 0.007 * v32
+    v34 = -0.006 * v33
+    v34 = v2 + v34
+    v34 = v34 + -0.84
+    v11 = -1 * v11
+    v11 = v11 * v34
+    v11 = v9 - v11
+    v11 = v7 * v11
+    v11 = v33 + v11
+    v16 = sin(v16)
+    v16 = -1 * v16
+    v16 = v16 * 0.33
+    v16 = 0.11 * v16
+    v33 = -1 * v17
+    v33 = v33 * v16
+    v9 = v11 * v21
+    v2 = v13 * v33
+    v2 = v9 + v2
+    v34 = v12 * v34
+    v12 = 0.009 * v3
+    v9 = 0.005 * v32
+    v9 = v12 + v9
+    v9 = v9 + 0.4
+    v8 = -1 * v8
+    v8 = v8 * v9
+    v8 = v34 - v8
+    v8 = v7 * v8
+    v8 = v3 + v8
+    v5 = cos(v5)
+    v5 = v5 * 0.29
+    v5 = 0.095 * v5
+    v3 = v20 * v5
+    v34 = v8 * v15
+    v12 = v14 * v3
+    v12 = v34 + v12
+    v9 = v4 * v9
+    v10 = -1 * v10
+    v1 = v10 * v1
+    v1 = v9 - v1
+    v1 = v7 * v1
+    v1 = v32 + v1
+    v32 = -1 * v15
+    v5 = v32 * v5
+    v32 = v1 * v20
+    v7 = v6 * v5
+    v7 = v32 + v7
+    v7 = v12 + v7
+    v16 = v21 * v16
+    v12 = v7 * v17
+    v32 = v23 * v16
+    v32 = v12 + v32
+    v32 = v2 - v32
+    v18 = cos(v18)
+    v18 = v18 * 0.49
+    v18 = 0.057 * v18
+    v2 = -1 * v19
+    v2 = v2 * v18
+    v12 = v32 * v24
+    v9 = v25 * v2
+    v9 = v12 + v9
+    v20 = v8 * v20
+    v5 = v14 * v5
+    v5 = v20 + v5
+    v15 = v1 * v15
+    v3 = v6 * v3
+    v3 = v15 + v3
+    v3 = v5 - v3
+    v18 = v24 * v18
+    v5 = v3 * v19
+    v15 = v22 * v18
+    v15 = v5 + v15
+    v15 = v9 - v15
+    v17 = v11 * v17
+    v16 = v13 * v16
+    v16 = v17 + v16
+    v21 = v7 * v21
+    v33 = v23 * v33
+    v33 = v21 + v33
+    v33 = v16 + v33
+    v33 = 0 - v33
+    v33 = v27 * v33
+    v33 = 0 - v33
+    v26 = v33 / v26
+    v15 = v15 * v27
+    v28 = v28 * v26
+    v28 = v15 + v28
+    v19 = v32 * v19
+    v18 = v25 * v18
+    v18 = v19 + v18
+    v24 = v3 * v24
+    v2 = v22 * v2
+    v2 = v24 + v2
+    v2 = v18 + v2
+    v2 = v2 * v27
+    v26 = v29 * v26
+    v26 = v2 + v26
+    return v30, v31, v28, v26, v27
+end
+
+-- Cosmos
+fields[37] = function(t, phase, radius, depth, spin)
+    local v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31, v32, v33, v34
+    -- Emitter
+    v1 = t * 0.09
+    v1 = v1 * spin
+    v1 = phase + v1
+    v2 = phase * 2.13
+    v3 = t * 0.54
+    v3 = v2 + v3
+    v2 = cos(phase)
+    v2 = 766 * v2
+    v4 = sin(v3)
+    v4 = 364 * v4
+    v1 = v3 + v1
+    v5 = cos(v1)
+    v5 = 350 * v5
+    -- Spatial displacement
+    v6 = 0.005 * v2
+    v7 = 0.008 * v4
+    v8 = 0.65 * t
+    v7 = v6 + v7
+    v8 = v7 + v8
+    v8 = v8 + 26.28
+    v7 = 0.007 * v5
+    v6 = -0.006 * v2
+    v9 = -0.84 * t
+    v10 = 2 * depth
+    v6 = v7 + v6
+    v9 = v6 + v9
+    v10 = v9 + v10
+    v9 = 0.009 * v4
+    v6 = 0.005 * v5
+    v7 = 0.4 * t
+    v6 = v9 + v6
+    v7 = v6 + v7
+    v7 = v7 + 26.28
+    v6 = 0.58 * depth
+    v6 = 0.42 + v6
+    v6 = 20 * v6
+    v9 = sin(v8)
+    v11 = cos(v10)
+    v12 = v9 - v11
+    v12 = v6 * v12
+    v12 = v2 + v12
+    v10 = sin(v10)
+    v2 = cos(v7)
+    v13 = v10 - v2
+    v13 = v6 * v13
+    v13 = v4 + v13
+    v7 = sin(v7)
+    v8 = cos(v8)
+    v4 = v7 - v8
+    v4 = v6 * v4
+    v4 = v5 + v4
+    -- Camera pitch, yaw and roll
+    v5 = 0.29 * t
+    v5 = 26.28 + v5
+    v14 = sin(v5)
+    v14 = 0.095 * v14
+    v15 = 0.33 * t
+    v15 = 26.28 + v15
+    v16 = cos(v15)
+    v16 = 0.11 * v16
+    v17 = 0.49 * t
+    v17 = 26.28 + v17
+    v18 = sin(v17)
+    v18 = 0.057 * v18
+    v18 = 0.03 + v18
+    v19 = cos(v14)
+    v20 = v13 * v19
+    v14 = sin(v14)
+    v21 = v4 * v14
+    v21 = v20 - v21
+    v20 = v13 * v14
+    v22 = v4 * v19
+    v22 = v20 + v22
+    v20 = cos(v16)
+    v23 = v12 * v20
+    v16 = sin(v16)
+    v24 = v22 * v16
+    v24 = v23 - v24
+    v23 = v12 * v16
+    v25 = v22 * v20
+    v25 = v23 + v25
+    v23 = cos(v18)
+    v26 = v24 * v23
+    v18 = sin(v18)
+    v27 = v21 * v18
+    v27 = v26 - v27
+    v26 = v24 * v18
+    v28 = v21 * v23
+    v28 = v26 + v28
+    -- Projection
+    v25 = 1560 - v25
+    v26 = 1560 / v25
+    v29 = v27 * v26
+    v30 = v28 * v26
+    -- Analytic velocity through the projection
+    v3 = cos(v3)
+    v3 = v3 * 0.54
+    v3 = 364 * v3
+    v31 = 0.008 * v3
+    v31 = v31 + 0.65
+    v8 = v8 * v31
+    v32 = 0.09 * spin
+    v32 = 0.54 + v32
+    v1 = sin(v1)
+    v1 = -1 * v1
+    v32 = v1 * v32
+    v32 = 350 * v32
+    v1 = 0.007 * v32
+    v1 = v1 + -0.84
+    v10 = -1 * v10
+    v10 = v10 * v1
+    v10 = v8 - v10
+    v10 = v6 * v10
+    v15 = sin(v15)
+    v15 = -1 * v15
+    v15 = v15 * 0.33
+    v15 = 0.11 * v15
+    v8 = -1 * v16
+    v8 = v8 * v15
+    v33 = v10 * v20
+    v34 = v12 * v8
+    v34 = v33 + v34
+    v1 = v11 * v1
+    v11 = 0.009 * v3
+    v33 = 0.005 * v32
+    v33 = v11 + v33
+    v33 = v33 + 0.4
+    v7 = -1 * v7
+    v7 = v7 * v33
+    v7 = v1 - v7
+    v7 = v6 * v7
+    v7 = v3 + v7
+    v5 = cos(v5)
+    v5 = v5 * 0.29
+    v5 = 0.095 * v5
+    v3 = v19 * v5
+    v1 = v7 * v14
+    v11 = v13 * v3
+    v11 = v1 + v11
+    v33 = v2 * v33
+    v9 = -1 * v9
+    v31 = v9 * v31
+    v31 = v33 - v31
+    v31 = v6 * v31
+    v31 = v32 + v31
+    v32 = -1 * v14
+    v5 = v32 * v5
+    v32 = v31 * v19
+    v6 = v4 * v5
+    v6 = v32 + v6
+    v6 = v11 + v6
+    v15 = v20 * v15
+    v11 = v6 * v16
+    v32 = v22 * v15
+    v32 = v11 + v32
+    v32 = v34 - v32
+    v17 = cos(v17)
+    v17 = v17 * 0.49
+    v17 = 0.057 * v17
+    v34 = -1 * v18
+    v34 = v34 * v17
+    v11 = v32 * v23
+    v33 = v24 * v34
+    v33 = v11 + v33
+    v19 = v7 * v19
+    v5 = v13 * v5
+    v5 = v19 + v5
+    v14 = v31 * v14
+    v3 = v4 * v3
+    v3 = v14 + v3
+    v3 = v5 - v3
+    v17 = v23 * v17
+    v5 = v3 * v18
+    v14 = v21 * v17
+    v14 = v5 + v14
+    v14 = v33 - v14
+    v16 = v10 * v16
+    v15 = v12 * v15
+    v15 = v16 + v15
+    v20 = v6 * v20
+    v8 = v22 * v8
+    v8 = v20 + v8
+    v8 = v15 + v8
+    v8 = 0 - v8
+    v8 = v26 * v8
+    v8 = 0 - v8
+    v25 = v8 / v25
+    v14 = v14 * v26
+    v27 = v27 * v25
+    v27 = v14 + v27
+    v18 = v32 * v18
+    v17 = v24 * v17
+    v17 = v18 + v17
+    v23 = v3 * v23
+    v34 = v21 * v34
+    v34 = v23 + v34
+    v34 = v17 + v34
+    v34 = v34 * v26
+    v25 = v28 * v25
+    v25 = v34 + v25
+    return v29, v30, v27, v25, v26
+end
+
+-- Tornado
+fields[38] = function(t, phase, radius, depth, spin)
+    local v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31, v32, v33, v34
+    -- Emitter
+    v1 = t * 0.92
+    v1 = v1 * spin
+    v1 = phase + v1
+    v2 = 689 * radius
+    v2 = 80 + v2
+    v3 = cos(v1)
+    v4 = v2 * v3
+    v5 = -683 * radius
+    v5 = 336 + v5
+    v1 = sin(v1)
+    v6 = 272 * radius
+    v7 = v6 * v1
+    -- Spatial displacement
+    v8 = 0.005 * v4
+    v9 = 0.008 * v5
+    v10 = 0.65 * t
+    v9 = v8 + v9
+    v10 = v9 + v10
+    v10 = v10 + 27.01
+    v9 = 0.007 * v7
+    v8 = -0.006 * v4
+    v11 = -0.84 * t
+    v12 = 2 * depth
+    v8 = v9 + v8
+    v11 = v8 + v11
+    v12 = v11 + v12
+    v11 = 0.009 * v5
+    v8 = 0.005 * v7
+    v9 = 0.4 * t
+    v8 = v11 + v8
+    v9 = v8 + v9
+    v9 = v9 + 27.01
+    v8 = 0.58 * depth
+    v8 = 0.42 + v8
+    v8 = 14 * v8
+    v11 = sin(v10)
+    v13 = cos(v12)
+    v14 = v11 - v13
+    v14 = v8 * v14
+    v14 = v4 + v14
+    v12 = sin(v12)
+    v4 = cos(v9)
+    v15 = v12 - v4
+    v15 = v8 * v15
+    v15 = v5 + v15
+    v9 = sin(v9)
+    v10 = cos(v10)
+    v5 = v9 - v10
+    v5 = v8 * v5
+    v5 = v7 + v5
+    -- Camera pitch, yaw and roll
+    v7 = 0.29 * t
+    v7 = 27.01 + v7
+    v16 = sin(v7)
+    v16 = 0.095 * v16
+    v17 = 0.33 * t
+    v17 = 27.01 + v17
+    v18 = cos(v17)
+    v18 = 0.11 * v18
+    v19 = 0.49 * t
+    v19 = 27.01 + v19
+    v20 = sin(v19)
+    v20 = 0.057 * v20
+    v20 = 0.07 + v20
+    v21 = cos(v16)
+    v22 = v15 * v21
+    v16 = sin(v16)
+    v23 = v5 * v16
+    v23 = v22 - v23
+    v22 = v15 * v16
+    v24 = v5 * v21
+    v24 = v22 + v24
+    v22 = cos(v18)
+    v25 = v14 * v22
+    v18 = sin(v18)
+    v26 = v24 * v18
+    v26 = v25 - v26
+    v25 = v14 * v18
+    v27 = v24 * v22
+    v27 = v25 + v27
+    v25 = cos(v20)
+    v28 = v26 * v25
+    v20 = sin(v20)
+    v29 = v23 * v20
+    v29 = v28 - v29
+    v28 = v26 * v20
+    v30 = v23 * v25
+    v30 = v28 + v30
+    -- Projection
+    v27 = 1560 - v27
+    v28 = 1560 / v27
+    v31 = v29 * v28
+    v32 = v30 * v28
+    -- Analytic velocity through the projection
+    v33 = 0.92 * spin
+    v1 = -1 * v1
+    v1 = v1 * v33
+    v1 = v2 * v1
+    v2 = 0.005 * v1
+    v2 = v2 + 0.65
+    v10 = v10 * v2
+    v33 = v3 * v33
+    v33 = v6 * v33
+    v6 = 0.007 * v33
+    v3 = -0.006 * v1
+    v3 = v6 + v3
+    v3 = v3 + -0.84
+    v12 = -1 * v12
+    v12 = v12 * v3
+    v12 = v10 - v12
+    v12 = v8 * v12
+    v12 = v1 + v12
+    v17 = sin(v17)
+    v17 = -1 * v17
+    v17 = v17 * 0.33
+    v17 = 0.11 * v17
+    v1 = -1 * v18
+    v1 = v1 * v17
+    v10 = v12 * v22
+    v6 = v14 * v1
+    v6 = v10 + v6
+    v3 = v13 * v3
+    v13 = 0.005 * v33
+    v13 = v13 + 0.4
+    v9 = -1 * v9
+    v9 = v9 * v13
+    v9 = v3 - v9
+    v9 = v8 * v9
+    v7 = cos(v7)
+    v7 = v7 * 0.29
+    v7 = 0.095 * v7
+    v3 = v21 * v7
+    v10 = v9 * v16
+    v34 = v15 * v3
+    v34 = v10 + v34
+    v13 = v4 * v13
+    v11 = -1 * v11
+    v2 = v11 * v2
+    v2 = v13 - v2
+    v2 = v8 * v2
+    v2 = v33 + v2
+    v33 = -1 * v16
+    v7 = v33 * v7
+    v33 = v2 * v21
+    v8 = v5 * v7
+    v8 = v33 + v8
+    v8 = v34 + v8
+    v17 = v22 * v17
+    v34 = v8 * v18
+    v33 = v24 * v17
+    v33 = v34 + v33
+    v33 = v6 - v33
+    v19 = cos(v19)
+    v19 = v19 * 0.49
+    v19 = 0.057 * v19
+    v6 = -1 * v20
+    v6 = v6 * v19
+    v34 = v33 * v25
+    v13 = v26 * v6
+    v13 = v34 + v13
+    v21 = v9 * v21
+    v7 = v15 * v7
+    v7 = v21 + v7
+    v16 = v2 * v16
+    v3 = v5 * v3
+    v3 = v16 + v3
+    v3 = v7 - v3
+    v19 = v25 * v19
+    v7 = v3 * v20
+    v16 = v23 * v19
+    v16 = v7 + v16
+    v16 = v13 - v16
+    v18 = v12 * v18
+    v17 = v14 * v17
+    v17 = v18 + v17
+    v22 = v8 * v22
+    v1 = v24 * v1
+    v1 = v22 + v1
+    v1 = v17 + v1
+    v1 = 0 - v1
+    v1 = v28 * v1
+    v1 = 0 - v1
+    v27 = v1 / v27
+    v16 = v16 * v28
+    v29 = v29 * v27
+    v29 = v16 + v29
+    v20 = v33 * v20
+    v19 = v26 * v19
+    v19 = v20 + v19
+    v25 = v3 * v25
+    v6 = v23 * v6
+    v6 = v25 + v6
+    v6 = v19 + v6
+    v6 = v6 * v28
+    v27 = v30 * v27
+    v27 = v6 + v27
+    return v31, v32, v29, v27, v28
+end
+
+-- Hour hand
+fields[39] = function(t, phase, radius, depth, spin)
+    local v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31, v32, v33, v34
+    -- Emitter
+    v1 = phase * 2.13
+    v2 = t * 0.54
+    v2 = v1 + v2
+    v1 = cos(t)
+    v3 = spin * 741
+    v3 = v3 * radius
+    v4 = v3 * v1
+    v5 = sin(t)
+    v6 = spin * 377
+    v6 = v6 * radius
+    v7 = v6 * v5
+    v8 = cos(v2)
+    v8 = 303 * v8
+    -- Spatial displacement
+    v9 = 0.005 * v4
+    v10 = 0.008 * v7
+    v11 = 0.65 * t
+    v10 = v9 + v10
+    v11 = v10 + v11
+    v11 = v11 + 27.74
+    v10 = 0.007 * v8
+    v9 = -0.006 * v4
+    v12 = -0.84 * t
+    v13 = 2 * depth
+    v9 = v10 + v9
+    v12 = v9 + v12
+    v13 = v12 + v13
+    v12 = 0.009 * v7
+    v9 = 0.005 * v8
+    v10 = 0.4 * t
+    v9 = v12 + v9
+    v10 = v9 + v10
+    v10 = v10 + 27.74
+    v9 = 0.58 * depth
+    v9 = 0.42 + v9
+    v9 = 2 * v9
+    v12 = sin(v11)
+    v14 = cos(v13)
+    v15 = v12 - v14
+    v15 = v9 * v15
+    v15 = v4 + v15
+    v13 = sin(v13)
+    v4 = cos(v10)
+    v16 = v13 - v4
+    v16 = v9 * v16
+    v16 = v7 + v16
+    v10 = sin(v10)
+    v11 = cos(v11)
+    v7 = v10 - v11
+    v7 = v9 * v7
+    v7 = v8 + v7
+    -- Camera pitch, yaw and roll
+    v8 = 0.29 * t
+    v8 = 27.74 + v8
+    v17 = sin(v8)
+    v17 = 0.095 * v17
+    v18 = 0.33 * t
+    v18 = 27.74 + v18
+    v19 = cos(v18)
+    v19 = 0.11 * v19
+    v20 = 0.49 * t
+    v20 = 27.74 + v20
+    v21 = sin(v20)
+    v21 = 0.057 * v21
+    v21 = 0.22 + v21
+    v22 = cos(v17)
+    v23 = v16 * v22
+    v17 = sin(v17)
+    v24 = v7 * v17
+    v24 = v23 - v24
+    v23 = v16 * v17
+    v25 = v7 * v22
+    v25 = v23 + v25
+    v23 = cos(v19)
+    v26 = v15 * v23
+    v19 = sin(v19)
+    v27 = v25 * v19
+    v27 = v26 - v27
+    v26 = v15 * v19
+    v28 = v25 * v23
+    v28 = v26 + v28
+    v26 = cos(v21)
+    v29 = v27 * v26
+    v21 = sin(v21)
+    v30 = v24 * v21
+    v30 = v29 - v30
+    v29 = v27 * v21
+    v31 = v24 * v26
+    v31 = v29 + v31
+    -- Projection
+    v28 = 1560 - v28
+    v29 = 1560 / v28
+    v32 = v30 * v29
+    v33 = v31 * v29
+    -- Analytic velocity through the projection
+    v5 = -1 * v5
+    v5 = v3 * v5
+    v3 = 0.005 * v5
+    v1 = v6 * v1
+    v6 = 0.008 * v1
+    v6 = v3 + v6
+    v6 = v6 + 0.65
+    v11 = v11 * v6
+    v2 = sin(v2)
+    v2 = -1 * v2
+    v2 = v2 * 0.54
+    v2 = 303 * v2
+    v3 = 0.007 * v2
+    v34 = -0.006 * v5
+    v34 = v3 + v34
+    v34 = v34 + -0.84
+    v13 = -1 * v13
+    v13 = v13 * v34
+    v13 = v11 - v13
+    v13 = v9 * v13
+    v13 = v5 + v13
+    v18 = sin(v18)
+    v18 = -1 * v18
+    v18 = v18 * 0.33
+    v18 = 0.11 * v18
+    v5 = -1 * v19
+    v5 = v5 * v18
+    v11 = v13 * v23
+    v3 = v15 * v5
+    v3 = v11 + v3
+    v34 = v14 * v34
+    v14 = 0.009 * v1
+    v11 = 0.005 * v2
+    v11 = v14 + v11
+    v11 = v11 + 0.4
+    v10 = -1 * v10
+    v10 = v10 * v11
+    v10 = v34 - v10
+    v10 = v9 * v10
+    v10 = v1 + v10
+    v8 = cos(v8)
+    v8 = v8 * 0.29
+    v8 = 0.095 * v8
+    v1 = v22 * v8
+    v34 = v10 * v17
+    v14 = v16 * v1
+    v14 = v34 + v14
+    v11 = v4 * v11
+    v12 = -1 * v12
+    v6 = v12 * v6
+    v6 = v11 - v6
+    v6 = v9 * v6
+    v6 = v2 + v6
+    v2 = -1 * v17
+    v8 = v2 * v8
+    v2 = v6 * v22
+    v9 = v7 * v8
+    v9 = v2 + v9
+    v9 = v14 + v9
+    v18 = v23 * v18
+    v14 = v9 * v19
+    v2 = v25 * v18
+    v2 = v14 + v2
+    v2 = v3 - v2
+    v20 = cos(v20)
+    v20 = v20 * 0.49
+    v20 = 0.057 * v20
+    v3 = -1 * v21
+    v3 = v3 * v20
+    v14 = v2 * v26
+    v11 = v27 * v3
+    v11 = v14 + v11
+    v22 = v10 * v22
+    v8 = v16 * v8
+    v8 = v22 + v8
+    v17 = v6 * v17
+    v1 = v7 * v1
+    v1 = v17 + v1
+    v1 = v8 - v1
+    v20 = v26 * v20
+    v8 = v1 * v21
+    v17 = v24 * v20
+    v17 = v8 + v17
+    v17 = v11 - v17
+    v19 = v13 * v19
+    v18 = v15 * v18
+    v18 = v19 + v18
+    v23 = v9 * v23
+    v5 = v25 * v5
+    v5 = v23 + v5
+    v5 = v18 + v5
+    v5 = 0 - v5
+    v5 = v29 * v5
+    v5 = 0 - v5
+    v28 = v5 / v28
+    v17 = v17 * v29
+    v30 = v30 * v28
+    v30 = v17 + v30
+    v21 = v2 * v21
+    v20 = v27 * v20
+    v20 = v21 + v20
+    v26 = v1 * v26
+    v3 = v24 * v3
+    v3 = v26 + v3
+    v3 = v20 + v3
+    v3 = v3 * v29
+    v28 = v31 * v28
+    v28 = v3 + v28
+    return v32, v33, v30, v28, v29
+end
+
+-- Petals
+fields[40] = function(t, phase, radius, depth, spin)
+    local v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31, v32, v33, v34, v35, v36, v37
+    -- Emitter
+    v1 = t * 0.38
+    v1 = v1 * spin
+    v1 = phase + v1
+    v2 = 3 * v1
+    v3 = 0.75 * t
+    v3 = v2 + v3
+    v2 = cos(v3)
+    v4 = cos(v1)
+    v5 = 644 * v2
+    v6 = v5 * v4
+    v7 = sin(v1)
+    v2 = 315 * v2
+    v8 = v2 * v7
+    v1 = 6 * v1
+    v9 = cos(v1)
+    v9 = 360 * v9
+    -- Spatial displacement
+    v10 = 0.005 * v6
+    v11 = 0.008 * v8
+    v12 = 0.65 * t
+    v11 = v10 + v11
+    v12 = v11 + v12
+    v12 = v12 + 28.47
+    v11 = 0.007 * v9
+    v10 = -0.006 * v6
+    v13 = -0.84 * t
+    v14 = 2 * depth
+    v10 = v11 + v10
+    v13 = v10 + v13
+    v14 = v13 + v14
+    v13 = 0.009 * v8
+    v10 = 0.005 * v9
+    v11 = 0.4 * t
+    v10 = v13 + v10
+    v11 = v10 + v11
+    v11 = v11 + 28.47
+    v10 = 0.58 * depth
+    v10 = 0.42 + v10
+    v10 = 3 * v10
+    v13 = sin(v12)
+    v15 = cos(v14)
+    v16 = v13 - v15
+    v16 = v10 * v16
+    v16 = v6 + v16
+    v14 = sin(v14)
+    v6 = cos(v11)
+    v17 = v14 - v6
+    v17 = v10 * v17
+    v17 = v8 + v17
+    v11 = sin(v11)
+    v12 = cos(v12)
+    v8 = v11 - v12
+    v8 = v10 * v8
+    v8 = v9 + v8
+    -- Camera pitch, yaw and roll
+    v9 = 0.29 * t
+    v9 = 28.47 + v9
+    v18 = sin(v9)
+    v18 = 0.095 * v18
+    v19 = 0.33 * t
+    v19 = 28.47 + v19
+    v20 = cos(v19)
+    v20 = 0.11 * v20
+    v21 = 0.49 * t
+    v21 = 28.47 + v21
+    v22 = sin(v21)
+    v22 = 0.057 * v22
+    v22 = 0.04 + v22
+    v23 = cos(v18)
+    v24 = v17 * v23
+    v18 = sin(v18)
+    v25 = v8 * v18
+    v25 = v24 - v25
+    v24 = v17 * v18
+    v26 = v8 * v23
+    v26 = v24 + v26
+    v24 = cos(v20)
+    v27 = v16 * v24
+    v20 = sin(v20)
+    v28 = v26 * v20
+    v28 = v27 - v28
+    v27 = v16 * v20
+    v29 = v26 * v24
+    v29 = v27 + v29
+    v27 = cos(v22)
+    v30 = v28 * v27
+    v22 = sin(v22)
+    v31 = v25 * v22
+    v31 = v30 - v31
+    v30 = v28 * v22
+    v32 = v25 * v27
+    v32 = v30 + v32
+    -- Projection
+    v29 = 1560 - v29
+    v30 = 1560 / v29
+    v33 = v31 * v30
+    v34 = v32 * v30
+    -- Analytic velocity through the projection
+    v35 = 0.38 * spin
+    v36 = 3 * v35
+    v36 = v36 + 0.75
+    v3 = sin(v3)
+    v3 = -1 * v3
+    v36 = v3 * v36
+    v3 = 644 * v36
+    v37 = -1 * v7
+    v37 = v37 * v35
+    v3 = v3 * v4
+    v37 = v5 * v37
+    v37 = v3 + v37
+    v3 = 0.005 * v37
+    v36 = 315 * v36
+    v4 = v4 * v35
+    v7 = v36 * v7
+    v4 = v2 * v4
+    v4 = v7 + v4
+    v7 = 0.008 * v4
+    v7 = v3 + v7
+    v7 = v7 + 0.65
+    v12 = v12 * v7
+    v35 = 6 * v35
+    v1 = sin(v1)
+    v1 = -1 * v1
+    v35 = v1 * v35
+    v35 = 360 * v35
+    v1 = 0.007 * v35
+    v3 = -0.006 * v37
+    v3 = v1 + v3
+    v3 = v3 + -0.84
+    v14 = -1 * v14
+    v14 = v14 * v3
+    v14 = v12 - v14
+    v14 = v10 * v14
+    v14 = v37 + v14
+    v19 = sin(v19)
+    v19 = -1 * v19
+    v19 = v19 * 0.33
+    v19 = 0.11 * v19
+    v37 = -1 * v20
+    v37 = v37 * v19
+    v12 = v14 * v24
+    v1 = v16 * v37
+    v1 = v12 + v1
+    v3 = v15 * v3
+    v15 = 0.009 * v4
+    v12 = 0.005 * v35
+    v12 = v15 + v12
+    v12 = v12 + 0.4
+    v11 = -1 * v11
+    v11 = v11 * v12
+    v11 = v3 - v11
+    v11 = v10 * v11
+    v11 = v4 + v11
+    v9 = cos(v9)
+    v9 = v9 * 0.29
+    v9 = 0.095 * v9
+    v4 = v23 * v9
+    v3 = v11 * v18
+    v15 = v17 * v4
+    v15 = v3 + v15
+    v12 = v6 * v12
+    v13 = -1 * v13
+    v7 = v13 * v7
+    v7 = v12 - v7
+    v7 = v10 * v7
+    v7 = v35 + v7
+    v35 = -1 * v18
+    v9 = v35 * v9
+    v35 = v7 * v23
+    v10 = v8 * v9
+    v10 = v35 + v10
+    v10 = v15 + v10
+    v19 = v24 * v19
+    v15 = v10 * v20
+    v35 = v26 * v19
+    v35 = v15 + v35
+    v35 = v1 - v35
+    v21 = cos(v21)
+    v21 = v21 * 0.49
+    v21 = 0.057 * v21
+    v1 = -1 * v22
+    v1 = v1 * v21
+    v15 = v35 * v27
+    v12 = v28 * v1
+    v12 = v15 + v12
+    v23 = v11 * v23
+    v9 = v17 * v9
+    v9 = v23 + v9
+    v18 = v7 * v18
+    v4 = v8 * v4
+    v4 = v18 + v4
+    v4 = v9 - v4
+    v21 = v27 * v21
+    v9 = v4 * v22
+    v18 = v25 * v21
+    v18 = v9 + v18
+    v18 = v12 - v18
+    v20 = v14 * v20
+    v19 = v16 * v19
+    v19 = v20 + v19
+    v24 = v10 * v24
+    v37 = v26 * v37
+    v37 = v24 + v37
+    v37 = v19 + v37
+    v37 = 0 - v37
+    v37 = v30 * v37
+    v37 = 0 - v37
+    v29 = v37 / v29
+    v18 = v18 * v30
+    v31 = v31 * v29
+    v31 = v18 + v31
+    v22 = v35 * v22
+    v21 = v28 * v21
+    v21 = v22 + v21
+    v27 = v4 * v27
+    v1 = v25 * v1
+    v1 = v27 + v1
+    v1 = v21 + v1
+    v1 = v1 * v30
+    v29 = v32 * v29
+    v29 = v1 + v29
+    return v33, v34, v31, v29, v30
+end
+
+-- Firefall
+fields[41] = function(t, phase, radius, depth, spin)
+    local v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31, v32, v33
+    -- Emitter
+    v1 = cos(phase)
+    v1 = 799 * v1
+    v2 = 2 * t
+    v3 = 15 * radius
+    v3 = v2 + v3
+    v2 = sin(v3)
+    v2 = 534 * v2
+    v4 = 7 * depth
+    v4 = phase + v4
+    v4 = sin(v4)
+    v4 = 340 * v4
+    -- Spatial displacement
+    v5 = 0.005 * v1
+    v6 = 0.008 * v2
+    v7 = 0.65 * t
+    v6 = v5 + v6
+    v7 = v6 + v7
+    v7 = v7 + 29.2
+    v6 = 0.007 * v4
+    v5 = -0.006 * v1
+    v8 = -0.84 * t
+    v9 = 2 * depth
+    v5 = v6 + v5
+    v8 = v5 + v8
+    v9 = v8 + v9
+    v8 = 0.009 * v2
+    v5 = 0.005 * v4
+    v6 = 0.4 * t
+    v5 = v8 + v5
+    v6 = v5 + v6
+    v6 = v6 + 29.2
+    v5 = 0.58 * depth
+    v5 = 0.42 + v5
+    v5 = 13 * v5
+    v8 = sin(v7)
+    v10 = cos(v9)
+    v11 = v8 - v10
+    v11 = v5 * v11
+    v11 = v1 + v11
+    v9 = sin(v9)
+    v1 = cos(v6)
+    v12 = v9 - v1
+    v12 = v5 * v12
+    v12 = v2 + v12
+    v6 = sin(v6)
+    v7 = cos(v7)
+    v2 = v6 - v7
+    v2 = v5 * v2
+    v2 = v4 + v2
+    -- Camera pitch, yaw and roll
+    v4 = 0.29 * t
+    v4 = 29.2 + v4
+    v13 = sin(v4)
+    v13 = 0.095 * v13
+    v14 = 0.33 * t
+    v14 = 29.2 + v14
+    v15 = cos(v14)
+    v15 = 0.11 * v15
+    v16 = 0.49 * t
+    v16 = 29.2 + v16
+    v17 = sin(v16)
+    v17 = 0.057 * v17
+    v17 = -0.3 + v17
+    v18 = cos(v13)
+    v19 = v12 * v18
+    v13 = sin(v13)
+    v20 = v2 * v13
+    v20 = v19 - v20
+    v19 = v12 * v13
+    v21 = v2 * v18
+    v21 = v19 + v21
+    v19 = cos(v15)
+    v22 = v11 * v19
+    v15 = sin(v15)
+    v23 = v21 * v15
+    v23 = v22 - v23
+    v22 = v11 * v15
+    v24 = v21 * v19
+    v24 = v22 + v24
+    v22 = cos(v17)
+    v25 = v23 * v22
+    v17 = sin(v17)
+    v26 = v20 * v17
+    v26 = v25 - v26
+    v25 = v23 * v17
+    v27 = v20 * v22
+    v27 = v25 + v27
+    -- Projection
+    v24 = 1560 - v24
+    v25 = 1560 / v24
+    v28 = v26 * v25
+    v29 = v27 * v25
+    -- Analytic velocity through the projection
+    v3 = cos(v3)
+    v3 = v3 * 2
+    v3 = 534 * v3
+    v30 = 0.008 * v3
+    v30 = v30 + 0.65
+    v7 = v7 * v30
+    v9 = -1 * v9
+    v9 = v9 * -0.84
+    v9 = v7 - v9
+    v9 = v5 * v9
+    v14 = sin(v14)
+    v14 = -1 * v14
+    v14 = v14 * 0.33
+    v14 = 0.11 * v14
+    v7 = -1 * v15
+    v7 = v7 * v14
+    v31 = v9 * v19
+    v32 = v11 * v7
+    v32 = v31 + v32
+    v10 = v10 * -0.84
+    v31 = 0.009 * v3
+    v31 = v31 + 0.4
+    v6 = -1 * v6
+    v6 = v6 * v31
+    v6 = v10 - v6
+    v6 = v5 * v6
+    v6 = v3 + v6
+    v4 = cos(v4)
+    v4 = v4 * 0.29
+    v4 = 0.095 * v4
+    v3 = v18 * v4
+    v10 = v6 * v13
+    v33 = v12 * v3
+    v33 = v10 + v33
+    v31 = v1 * v31
+    v8 = -1 * v8
+    v30 = v8 * v30
+    v30 = v31 - v30
+    v30 = v5 * v30
+    v5 = -1 * v13
+    v4 = v5 * v4
+    v5 = v30 * v18
+    v31 = v2 * v4
+    v31 = v5 + v31
+    v31 = v33 + v31
+    v14 = v19 * v14
+    v33 = v31 * v15
+    v5 = v21 * v14
+    v5 = v33 + v5
+    v5 = v32 - v5
+    v16 = cos(v16)
+    v16 = v16 * 0.49
+    v16 = 0.057 * v16
+    v32 = -1 * v17
+    v32 = v32 * v16
+    v33 = v5 * v22
+    v8 = v23 * v32
+    v8 = v33 + v8
+    v18 = v6 * v18
+    v4 = v12 * v4
+    v4 = v18 + v4
+    v13 = v30 * v13
+    v3 = v2 * v3
+    v3 = v13 + v3
+    v3 = v4 - v3
+    v16 = v22 * v16
+    v4 = v3 * v17
+    v13 = v20 * v16
+    v13 = v4 + v13
+    v13 = v8 - v13
+    v15 = v9 * v15
+    v14 = v11 * v14
+    v14 = v15 + v14
+    v19 = v31 * v19
+    v7 = v21 * v7
+    v7 = v19 + v7
+    v7 = v14 + v7
+    v7 = 0 - v7
+    v7 = v25 * v7
+    v7 = 0 - v7
+    v24 = v7 / v24
+    v13 = v13 * v25
+    v26 = v26 * v24
+    v26 = v13 + v26
+    v17 = v5 * v17
+    v16 = v23 * v16
+    v16 = v17 + v16
+    v22 = v3 * v22
+    v32 = v20 * v32
+    v32 = v22 + v32
+    v32 = v16 + v32
+    v32 = v32 * v25
+    v24 = v27 * v24
+    v24 = v32 + v24
+    return v28, v29, v26, v24, v25
+end
+
+-- Tesseract
+fields[42] = function(t, phase, radius, depth, spin)
+    local v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31, v32, v33, v34, v35, v36, v37, v38, v39
+    -- Emitter
+    v1 = t * 0.41
+    v1 = v1 * spin
+    v1 = phase + v1
+    v2 = phase * 2.13
+    v3 = t * 0.54
+    v3 = v2 + v3
+    v2 = cos(v1)
+    v4 = 4 * v1
+    v5 = cos(v4)
+    v5 = 0.32 * v5
+    v5 = 1 + v5
+    v2 = 551 * v2
+    v6 = v2 * v5
+    v7 = sin(v3)
+    v8 = 4 * v3
+    v9 = cos(v8)
+    v9 = 0.24 * v9
+    v9 = 1 + v9
+    v7 = 293 * v7
+    v10 = v7 * v9
+    v11 = 3 * v1
+    v12 = cos(v11)
+    v12 = 322 * v12
+    -- Spatial displacement
+    v13 = 0.005 * v6
+    v14 = 0.008 * v10
+    v15 = 0.65 * t
+    v14 = v13 + v14
+    v15 = v14 + v15
+    v15 = v15 + 29.93
+    v14 = 0.007 * v12
+    v13 = -0.006 * v6
+    v16 = -0.84 * t
+    v17 = 2 * depth
+    v13 = v14 + v13
+    v16 = v13 + v16
+    v17 = v16 + v17
+    v16 = 0.009 * v10
+    v13 = 0.005 * v12
+    v14 = 0.4 * t
+    v13 = v16 + v13
+    v14 = v13 + v14
+    v14 = v14 + 29.93
+    v13 = 0.58 * depth
+    v13 = 0.42 + v13
+    v13 = 5 * v13
+    v16 = sin(v15)
+    v18 = cos(v17)
+    v19 = v16 - v18
+    v19 = v13 * v19
+    v19 = v6 + v19
+    v17 = sin(v17)
+    v6 = cos(v14)
+    v20 = v17 - v6
+    v20 = v13 * v20
+    v20 = v10 + v20
+    v14 = sin(v14)
+    v15 = cos(v15)
+    v10 = v14 - v15
+    v10 = v13 * v10
+    v10 = v12 + v10
+    -- Camera pitch, yaw and roll
+    v12 = 0.29 * t
+    v12 = 29.93 + v12
+    v21 = sin(v12)
+    v21 = 0.095 * v21
+    v22 = 0.33 * t
+    v22 = 29.93 + v22
+    v23 = cos(v22)
+    v23 = 0.11 * v23
+    v24 = 0.49 * t
+    v24 = 29.93 + v24
+    v25 = sin(v24)
+    v25 = 0.057 * v25
+    v25 = 0.2 + v25
+    v26 = cos(v21)
+    v27 = v20 * v26
+    v21 = sin(v21)
+    v28 = v10 * v21
+    v28 = v27 - v28
+    v27 = v20 * v21
+    v29 = v10 * v26
+    v29 = v27 + v29
+    v27 = cos(v23)
+    v30 = v19 * v27
+    v23 = sin(v23)
+    v31 = v29 * v23
+    v31 = v30 - v31
+    v30 = v19 * v23
+    v32 = v29 * v27
+    v32 = v30 + v32
+    v30 = cos(v25)
+    v33 = v31 * v30
+    v25 = sin(v25)
+    v34 = v28 * v25
+    v34 = v33 - v34
+    v33 = v31 * v25
+    v35 = v28 * v30
+    v35 = v33 + v35
+    -- Projection
+    v32 = 1560 - v32
+    v33 = 1560 / v32
+    v36 = v34 * v33
+    v37 = v35 * v33
+    -- Analytic velocity through the projection
+    v38 = 0.41 * spin
+    v1 = sin(v1)
+    v1 = -1 * v1
+    v1 = v1 * v38
+    v1 = 551 * v1
+    v39 = 4 * v38
+    v4 = sin(v4)
+    v4 = -1 * v4
+    v39 = v4 * v39
+    v39 = 0.32 * v39
+    v5 = v1 * v5
+    v39 = v2 * v39
+    v39 = v5 + v39
+    v5 = 0.005 * v39
+    v3 = cos(v3)
+    v3 = v3 * 0.54
+    v3 = 293 * v3
+    v8 = sin(v8)
+    v8 = -1 * v8
+    v8 = v8 * 2.16
+    v8 = 0.24 * v8
+    v9 = v3 * v9
+    v8 = v7 * v8
+    v8 = v9 + v8
+    v9 = 0.008 * v8
+    v9 = v5 + v9
+    v9 = v9 + 0.65
+    v15 = v15 * v9
+    v38 = 3 * v38
+    v11 = sin(v11)
+    v11 = -1 * v11
+    v38 = v11 * v38
+    v38 = 322 * v38
+    v11 = 0.007 * v38
+    v5 = -0.006 * v39
+    v5 = v11 + v5
+    v5 = v5 + -0.84
+    v17 = -1 * v17
+    v17 = v17 * v5
+    v17 = v15 - v17
+    v17 = v13 * v17
+    v17 = v39 + v17
+    v22 = sin(v22)
+    v22 = -1 * v22
+    v22 = v22 * 0.33
+    v22 = 0.11 * v22
+    v39 = -1 * v23
+    v39 = v39 * v22
+    v15 = v17 * v27
+    v11 = v19 * v39
+    v11 = v15 + v11
+    v5 = v18 * v5
+    v18 = 0.009 * v8
+    v15 = 0.005 * v38
+    v15 = v18 + v15
+    v15 = v15 + 0.4
+    v14 = -1 * v14
+    v14 = v14 * v15
+    v14 = v5 - v14
+    v14 = v13 * v14
+    v14 = v8 + v14
+    v12 = cos(v12)
+    v12 = v12 * 0.29
+    v12 = 0.095 * v12
+    v8 = v26 * v12
+    v5 = v14 * v21
+    v18 = v20 * v8
+    v18 = v5 + v18
+    v15 = v6 * v15
+    v16 = -1 * v16
+    v9 = v16 * v9
+    v9 = v15 - v9
+    v9 = v13 * v9
+    v9 = v38 + v9
+    v38 = -1 * v21
+    v12 = v38 * v12
+    v38 = v9 * v26
+    v13 = v10 * v12
+    v13 = v38 + v13
+    v13 = v18 + v13
+    v22 = v27 * v22
+    v18 = v13 * v23
+    v38 = v29 * v22
+    v38 = v18 + v38
+    v38 = v11 - v38
+    v24 = cos(v24)
+    v24 = v24 * 0.49
+    v24 = 0.057 * v24
+    v11 = -1 * v25
+    v11 = v11 * v24
+    v18 = v38 * v30
+    v15 = v31 * v11
+    v15 = v18 + v15
+    v26 = v14 * v26
+    v12 = v20 * v12
+    v12 = v26 + v12
+    v21 = v9 * v21
+    v8 = v10 * v8
+    v8 = v21 + v8
+    v8 = v12 - v8
+    v24 = v30 * v24
+    v12 = v8 * v25
+    v21 = v28 * v24
+    v21 = v12 + v21
+    v21 = v15 - v21
+    v23 = v17 * v23
+    v22 = v19 * v22
+    v22 = v23 + v22
+    v27 = v13 * v27
+    v39 = v29 * v39
+    v39 = v27 + v39
+    v39 = v22 + v39
+    v39 = 0 - v39
+    v39 = v33 * v39
+    v39 = 0 - v39
+    v32 = v39 / v32
+    v21 = v21 * v33
+    v34 = v34 * v32
+    v34 = v21 + v34
+    v25 = v38 * v25
+    v24 = v31 * v24
+    v24 = v25 + v24
+    v30 = v8 * v30
+    v11 = v28 * v11
+    v11 = v30 + v11
+    v11 = v24 + v11
+    v11 = v11 * v33
+    v32 = v35 * v32
+    v32 = v11 + v32
+    return v36, v37, v34, v32, v33
+end
+
+-- Neon fan
+fields[43] = function(t, phase, radius, depth, spin)
+    local v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31, v32, v33, v34, v35, v36, v37
+    -- Emitter
+    v1 = t * 0.41
+    v1 = v1 * spin
+    v1 = phase + v1
+    v2 = cos(v1)
+    v3 = 645 * v2
+    v1 = sin(v1)
+    v4 = 7 * depth
+    v4 = t + v4
+    v5 = cos(v4)
+    v6 = 268 * v1
+    v7 = v6 * v5
+    v4 = sin(v4)
+    v8 = 371 * v1
+    v9 = v8 * v4
+    -- Spatial displacement
+    v10 = 0.005 * v3
+    v11 = 0.008 * v7
+    v12 = 0.65 * t
+    v11 = v10 + v11
+    v12 = v11 + v12
+    v12 = v12 + 30.66
+    v11 = 0.007 * v9
+    v10 = -0.006 * v3
+    v13 = -0.84 * t
+    v14 = 2 * depth
+    v10 = v11 + v10
+    v13 = v10 + v13
+    v14 = v13 + v14
+    v13 = 0.009 * v7
+    v10 = 0.005 * v9
+    v11 = 0.4 * t
+    v10 = v13 + v10
+    v11 = v10 + v11
+    v11 = v11 + 30.66
+    v10 = 0.58 * depth
+    v10 = 0.42 + v10
+    v10 = 3 * v10
+    v13 = sin(v12)
+    v15 = cos(v14)
+    v16 = v13 - v15
+    v16 = v10 * v16
+    v16 = v3 + v16
+    v14 = sin(v14)
+    v3 = cos(v11)
+    v17 = v14 - v3
+    v17 = v10 * v17
+    v17 = v7 + v17
+    v11 = sin(v11)
+    v12 = cos(v12)
+    v7 = v11 - v12
+    v7 = v10 * v7
+    v7 = v9 + v7
+    -- Camera pitch, yaw and roll
+    v9 = 0.29 * t
+    v9 = 30.66 + v9
+    v18 = sin(v9)
+    v18 = 0.095 * v18
+    v19 = 0.33 * t
+    v19 = 30.66 + v19
+    v20 = cos(v19)
+    v20 = 0.11 * v20
+    v21 = 0.49 * t
+    v21 = 30.66 + v21
+    v22 = sin(v21)
+    v22 = 0.057 * v22
+    v22 = -0.25 + v22
+    v23 = cos(v18)
+    v24 = v17 * v23
+    v18 = sin(v18)
+    v25 = v7 * v18
+    v25 = v24 - v25
+    v24 = v17 * v18
+    v26 = v7 * v23
+    v26 = v24 + v26
+    v24 = cos(v20)
+    v27 = v16 * v24
+    v20 = sin(v20)
+    v28 = v26 * v20
+    v28 = v27 - v28
+    v27 = v16 * v20
+    v29 = v26 * v24
+    v29 = v27 + v29
+    v27 = cos(v22)
+    v30 = v28 * v27
+    v22 = sin(v22)
+    v31 = v25 * v22
+    v31 = v30 - v31
+    v30 = v28 * v22
+    v32 = v25 * v27
+    v32 = v30 + v32
+    -- Projection
+    v29 = 1560 - v29
+    v30 = 1560 / v29
+    v33 = v31 * v30
+    v34 = v32 * v30
+    -- Analytic velocity through the projection
+    v35 = 0.41 * spin
+    v1 = -1 * v1
+    v1 = v1 * v35
+    v1 = 645 * v1
+    v36 = 0.005 * v1
+    v35 = v2 * v35
+    v2 = 268 * v35
+    v37 = -1 * v4
+    v2 = v2 * v5
+    v37 = v6 * v37
+    v37 = v2 + v37
+    v2 = 0.008 * v37
+    v2 = v36 + v2
+    v2 = v2 + 0.65
+    v12 = v12 * v2
+    v35 = 371 * v35
+    v4 = v35 * v4
+    v5 = v8 * v5
+    v5 = v4 + v5
+    v4 = 0.007 * v5
+    v8 = -0.006 * v1
+    v8 = v4 + v8
+    v8 = v8 + -0.84
+    v14 = -1 * v14
+    v14 = v14 * v8
+    v14 = v12 - v14
+    v14 = v10 * v14
+    v14 = v1 + v14
+    v19 = sin(v19)
+    v19 = -1 * v19
+    v19 = v19 * 0.33
+    v19 = 0.11 * v19
+    v1 = -1 * v20
+    v1 = v1 * v19
+    v12 = v14 * v24
+    v4 = v16 * v1
+    v4 = v12 + v4
+    v8 = v15 * v8
+    v15 = 0.009 * v37
+    v12 = 0.005 * v5
+    v12 = v15 + v12
+    v12 = v12 + 0.4
+    v11 = -1 * v11
+    v11 = v11 * v12
+    v11 = v8 - v11
+    v11 = v10 * v11
+    v11 = v37 + v11
+    v9 = cos(v9)
+    v9 = v9 * 0.29
+    v9 = 0.095 * v9
+    v37 = v23 * v9
+    v8 = v11 * v18
+    v15 = v17 * v37
+    v15 = v8 + v15
+    v12 = v3 * v12
+    v13 = -1 * v13
+    v2 = v13 * v2
+    v2 = v12 - v2
+    v2 = v10 * v2
+    v2 = v5 + v2
+    v5 = -1 * v18
+    v9 = v5 * v9
+    v5 = v2 * v23
+    v10 = v7 * v9
+    v10 = v5 + v10
+    v10 = v15 + v10
+    v19 = v24 * v19
+    v15 = v10 * v20
+    v5 = v26 * v19
+    v5 = v15 + v5
+    v5 = v4 - v5
+    v21 = cos(v21)
+    v21 = v21 * 0.49
+    v21 = 0.057 * v21
+    v4 = -1 * v22
+    v4 = v4 * v21
+    v15 = v5 * v27
+    v12 = v28 * v4
+    v12 = v15 + v12
+    v23 = v11 * v23
+    v9 = v17 * v9
+    v9 = v23 + v9
+    v18 = v2 * v18
+    v37 = v7 * v37
+    v37 = v18 + v37
+    v37 = v9 - v37
+    v21 = v27 * v21
+    v9 = v37 * v22
+    v18 = v25 * v21
+    v18 = v9 + v18
+    v18 = v12 - v18
+    v20 = v14 * v20
+    v19 = v16 * v19
+    v19 = v20 + v19
+    v24 = v10 * v24
+    v1 = v26 * v1
+    v1 = v24 + v1
+    v1 = v19 + v1
+    v1 = 0 - v1
+    v1 = v30 * v1
+    v1 = 0 - v1
+    v29 = v1 / v29
+    v18 = v18 * v30
+    v31 = v31 * v29
+    v31 = v18 + v31
+    v22 = v5 * v22
+    v21 = v28 * v21
+    v21 = v22 + v21
+    v27 = v37 * v27
+    v4 = v25 * v4
+    v4 = v27 + v4
+    v4 = v21 + v4
+    v4 = v4 * v30
+    v29 = v32 * v29
+    v29 = v4 + v29
+    return v33, v34, v31, v29, v30
+end
+
+-- Signal
+fields[44] = function(t, phase, radius, depth, spin)
+    local v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31, v32, v33, v34, v35, v36, v37
+    -- Emitter
+    v1 = t * 0.43
+    v1 = v1 * spin
+    v1 = phase + v1
+    v2 = phase * 2.13
+    v3 = t * 0.54
+    v3 = v2 + v3
+    v2 = cos(v1)
+    v4 = 744 * v2
+    v5 = 13 * v2
+    v5 = v5 + t
+    v6 = sin(v5)
+    v1 = sin(v1)
+    v6 = 283 * v6
+    v7 = v6 * v1
+    v8 = cos(v3)
+    v8 = 233 * v8
+    -- Spatial displacement
+    v9 = 0.005 * v4
+    v10 = 0.008 * v7
+    v11 = 0.65 * t
+    v10 = v9 + v10
+    v11 = v10 + v11
+    v11 = v11 + 31.39
+    v10 = 0.007 * v8
+    v9 = -0.006 * v4
+    v12 = -0.84 * t
+    v13 = 2 * depth
+    v9 = v10 + v9
+    v12 = v9 + v12
+    v13 = v12 + v13
+    v12 = 0.009 * v7
+    v9 = 0.005 * v8
+    v10 = 0.4 * t
+    v9 = v12 + v9
+    v10 = v9 + v10
+    v10 = v10 + 31.39
+    v9 = 0.58 * depth
+    v9 = 0.42 + v9
+    v9 = 7 * v9
+    v12 = sin(v11)
+    v14 = cos(v13)
+    v15 = v12 - v14
+    v15 = v9 * v15
+    v15 = v4 + v15
+    v13 = sin(v13)
+    v4 = cos(v10)
+    v16 = v13 - v4
+    v16 = v9 * v16
+    v16 = v7 + v16
+    v10 = sin(v10)
+    v11 = cos(v11)
+    v7 = v10 - v11
+    v7 = v9 * v7
+    v7 = v8 + v7
+    -- Camera pitch, yaw and roll
+    v8 = 0.29 * t
+    v8 = 31.39 + v8
+    v17 = sin(v8)
+    v17 = 0.095 * v17
+    v18 = 0.33 * t
+    v18 = 31.39 + v18
+    v19 = cos(v18)
+    v19 = 0.11 * v19
+    v20 = 0.49 * t
+    v20 = 31.39 + v20
+    v21 = sin(v20)
+    v21 = 0.057 * v21
+    v21 = 0.02 + v21
+    v22 = cos(v17)
+    v23 = v16 * v22
+    v17 = sin(v17)
+    v24 = v7 * v17
+    v24 = v23 - v24
+    v23 = v16 * v17
+    v25 = v7 * v22
+    v25 = v23 + v25
+    v23 = cos(v19)
+    v26 = v15 * v23
+    v19 = sin(v19)
+    v27 = v25 * v19
+    v27 = v26 - v27
+    v26 = v15 * v19
+    v28 = v25 * v23
+    v28 = v26 + v28
+    v26 = cos(v21)
+    v29 = v27 * v26
+    v21 = sin(v21)
+    v30 = v24 * v21
+    v30 = v29 - v30
+    v29 = v27 * v21
+    v31 = v24 * v26
+    v31 = v29 + v31
+    -- Projection
+    v28 = 1560 - v28
+    v29 = 1560 / v28
+    v32 = v30 * v29
+    v33 = v31 * v29
+    -- Analytic velocity through the projection
+    v34 = 0.43 * spin
+    v35 = -1 * v1
+    v35 = v35 * v34
+    v36 = 744 * v35
+    v37 = 0.005 * v36
+    v35 = 13 * v35
+    v35 = v35 + 1
+    v5 = cos(v5)
+    v35 = v5 * v35
+    v35 = 283 * v35
+    v34 = v2 * v34
+    v1 = v35 * v1
+    v34 = v6 * v34
+    v34 = v1 + v34
+    v1 = 0.008 * v34
+    v1 = v37 + v1
+    v1 = v1 + 0.65
+    v11 = v11 * v1
+    v3 = sin(v3)
+    v3 = -1 * v3
+    v3 = v3 * 0.54
+    v3 = 233 * v3
+    v37 = 0.007 * v3
+    v6 = -0.006 * v36
+    v6 = v37 + v6
+    v6 = v6 + -0.84
+    v13 = -1 * v13
+    v13 = v13 * v6
+    v13 = v11 - v13
+    v13 = v9 * v13
+    v13 = v36 + v13
+    v18 = sin(v18)
+    v18 = -1 * v18
+    v18 = v18 * 0.33
+    v18 = 0.11 * v18
+    v36 = -1 * v19
+    v36 = v36 * v18
+    v11 = v13 * v23
+    v37 = v15 * v36
+    v37 = v11 + v37
+    v6 = v14 * v6
+    v14 = 0.009 * v34
+    v11 = 0.005 * v3
+    v11 = v14 + v11
+    v11 = v11 + 0.4
+    v10 = -1 * v10
+    v10 = v10 * v11
+    v10 = v6 - v10
+    v10 = v9 * v10
+    v10 = v34 + v10
+    v8 = cos(v8)
+    v8 = v8 * 0.29
+    v8 = 0.095 * v8
+    v34 = v22 * v8
+    v6 = v10 * v17
+    v14 = v16 * v34
+    v14 = v6 + v14
+    v11 = v4 * v11
+    v12 = -1 * v12
+    v1 = v12 * v1
+    v1 = v11 - v1
+    v1 = v9 * v1
+    v1 = v3 + v1
+    v3 = -1 * v17
+    v8 = v3 * v8
+    v3 = v1 * v22
+    v9 = v7 * v8
+    v9 = v3 + v9
+    v9 = v14 + v9
+    v18 = v23 * v18
+    v14 = v9 * v19
+    v3 = v25 * v18
+    v3 = v14 + v3
+    v3 = v37 - v3
+    v20 = cos(v20)
+    v20 = v20 * 0.49
+    v20 = 0.057 * v20
+    v37 = -1 * v21
+    v37 = v37 * v20
+    v14 = v3 * v26
+    v11 = v27 * v37
+    v11 = v14 + v11
+    v22 = v10 * v22
+    v8 = v16 * v8
+    v8 = v22 + v8
+    v17 = v1 * v17
+    v34 = v7 * v34
+    v34 = v17 + v34
+    v34 = v8 - v34
+    v20 = v26 * v20
+    v8 = v34 * v21
+    v17 = v24 * v20
+    v17 = v8 + v17
+    v17 = v11 - v17
+    v19 = v13 * v19
+    v18 = v15 * v18
+    v18 = v19 + v18
+    v23 = v9 * v23
+    v36 = v25 * v36
+    v36 = v23 + v36
+    v36 = v18 + v36
+    v36 = 0 - v36
+    v36 = v29 * v36
+    v36 = 0 - v36
+    v28 = v36 / v28
+    v17 = v17 * v29
+    v30 = v30 * v28
+    v30 = v17 + v30
+    v21 = v3 * v21
+    v20 = v27 * v20
+    v20 = v21 + v20
+    v26 = v34 * v26
+    v37 = v24 * v37
+    v37 = v26 + v37
+    v37 = v20 + v37
+    v37 = v37 * v29
+    v28 = v31 * v28
+    v28 = v37 + v28
+    return v32, v33, v30, v28, v29
+end
+
+-- Delta
+fields[45] = function(t, phase, radius, depth, spin)
+    local v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31, v32, v33, v34, v35
+    -- Emitter
+    v1 = t * 0.46
+    v1 = v1 * spin
+    v1 = phase + v1
+    v2 = cos(v1)
+    v3 = 2 * v1
+    v4 = cos(v3)
+    v5 = 0.48 * v4
+    v5 = v2 + v5
+    v5 = 480 * v5
+    v6 = sin(v1)
+    v3 = sin(v3)
+    v7 = -0.48 * v3
+    v7 = v6 + v7
+    v7 = 223 * v7
+    v1 = 3 * v1
+    v8 = sin(v1)
+    v8 = 264 * v8
+    -- Spatial displacement
+    v9 = 0.005 * v5
+    v10 = 0.008 * v7
+    v11 = 0.65 * t
+    v10 = v9 + v10
+    v11 = v10 + v11
+    v11 = v11 + 32.12
+    v10 = 0.007 * v8
+    v9 = -0.006 * v5
+    v12 = -0.84 * t
+    v13 = 2 * depth
+    v9 = v10 + v9
+    v12 = v9 + v12
+    v13 = v12 + v13
+    v12 = 0.009 * v7
+    v9 = 0.005 * v8
+    v10 = 0.4 * t
+    v9 = v12 + v9
+    v10 = v9 + v10
+    v10 = v10 + 32.12
+    v9 = 0.58 * depth
+    v9 = 0.42 + v9
+    v9 = 6 * v9
+    v12 = sin(v11)
+    v14 = cos(v13)
+    v15 = v12 - v14
+    v15 = v9 * v15
+    v15 = v5 + v15
+    v13 = sin(v13)
+    v5 = cos(v10)
+    v16 = v13 - v5
+    v16 = v9 * v16
+    v16 = v7 + v16
+    v10 = sin(v10)
+    v11 = cos(v11)
+    v7 = v10 - v11
+    v7 = v9 * v7
+    v7 = v8 + v7
+    -- Camera pitch, yaw and roll
+    v8 = 0.29 * t
+    v8 = 32.12 + v8
+    v17 = sin(v8)
+    v17 = 0.095 * v17
+    v18 = 0.33 * t
+    v18 = 32.12 + v18
+    v19 = cos(v18)
+    v19 = 0.11 * v19
+    v20 = 0.49 * t
+    v20 = 32.12 + v20
+    v21 = sin(v20)
+    v21 = 0.057 * v21
+    v21 = -0.06 + v21
+    v22 = cos(v17)
+    v23 = v16 * v22
+    v17 = sin(v17)
+    v24 = v7 * v17
+    v24 = v23 - v24
+    v23 = v16 * v17
+    v25 = v7 * v22
+    v25 = v23 + v25
+    v23 = cos(v19)
+    v26 = v15 * v23
+    v19 = sin(v19)
+    v27 = v25 * v19
+    v27 = v26 - v27
+    v26 = v15 * v19
+    v28 = v25 * v23
+    v28 = v26 + v28
+    v26 = cos(v21)
+    v29 = v27 * v26
+    v21 = sin(v21)
+    v30 = v24 * v21
+    v30 = v29 - v30
+    v29 = v27 * v21
+    v31 = v24 * v26
+    v31 = v29 + v31
+    -- Projection
+    v28 = 1560 - v28
+    v29 = 1560 / v28
+    v32 = v30 * v29
+    v33 = v31 * v29
+    -- Analytic velocity through the projection
+    v34 = 0.46 * spin
+    v6 = -1 * v6
+    v6 = v6 * v34
+    v35 = 2 * v34
+    v3 = -1 * v3
+    v3 = v3 * v35
+    v3 = 0.48 * v3
+    v3 = v6 + v3
+    v3 = 480 * v3
+    v6 = 0.005 * v3
+    v2 = v2 * v34
+    v35 = v4 * v35
+    v35 = -0.48 * v35
+    v35 = v2 + v35
+    v35 = 223 * v35
+    v2 = 0.008 * v35
+    v2 = v6 + v2
+    v2 = v2 + 0.65
+    v11 = v11 * v2
+    v34 = 3 * v34
+    v1 = cos(v1)
+    v34 = v1 * v34
+    v34 = 264 * v34
+    v1 = 0.007 * v34
+    v6 = -0.006 * v3
+    v6 = v1 + v6
+    v6 = v6 + -0.84
+    v13 = -1 * v13
+    v13 = v13 * v6
+    v13 = v11 - v13
+    v13 = v9 * v13
+    v13 = v3 + v13
+    v18 = sin(v18)
+    v18 = -1 * v18
+    v18 = v18 * 0.33
+    v18 = 0.11 * v18
+    v3 = -1 * v19
+    v3 = v3 * v18
+    v11 = v13 * v23
+    v1 = v15 * v3
+    v1 = v11 + v1
+    v6 = v14 * v6
+    v14 = 0.009 * v35
+    v11 = 0.005 * v34
+    v11 = v14 + v11
+    v11 = v11 + 0.4
+    v10 = -1 * v10
+    v10 = v10 * v11
+    v10 = v6 - v10
+    v10 = v9 * v10
+    v10 = v35 + v10
+    v8 = cos(v8)
+    v8 = v8 * 0.29
+    v8 = 0.095 * v8
+    v35 = v22 * v8
+    v6 = v10 * v17
+    v14 = v16 * v35
+    v14 = v6 + v14
+    v11 = v5 * v11
+    v12 = -1 * v12
+    v2 = v12 * v2
+    v2 = v11 - v2
+    v2 = v9 * v2
+    v2 = v34 + v2
+    v34 = -1 * v17
+    v8 = v34 * v8
+    v34 = v2 * v22
+    v9 = v7 * v8
+    v9 = v34 + v9
+    v9 = v14 + v9
+    v18 = v23 * v18
+    v14 = v9 * v19
+    v34 = v25 * v18
+    v34 = v14 + v34
+    v34 = v1 - v34
+    v20 = cos(v20)
+    v20 = v20 * 0.49
+    v20 = 0.057 * v20
+    v1 = -1 * v21
+    v1 = v1 * v20
+    v14 = v34 * v26
+    v11 = v27 * v1
+    v11 = v14 + v11
+    v22 = v10 * v22
+    v8 = v16 * v8
+    v8 = v22 + v8
+    v17 = v2 * v17
+    v35 = v7 * v35
+    v35 = v17 + v35
+    v35 = v8 - v35
+    v20 = v26 * v20
+    v8 = v35 * v21
+    v17 = v24 * v20
+    v17 = v8 + v17
+    v17 = v11 - v17
+    v19 = v13 * v19
+    v18 = v15 * v18
+    v18 = v19 + v18
+    v23 = v9 * v23
+    v3 = v25 * v3
+    v3 = v23 + v3
+    v3 = v18 + v3
+    v3 = 0 - v3
+    v3 = v29 * v3
+    v3 = 0 - v3
+    v28 = v3 / v28
+    v17 = v17 * v29
+    v30 = v30 * v28
+    v30 = v17 + v30
+    v21 = v34 * v21
+    v20 = v27 * v20
+    v20 = v21 + v20
+    v26 = v35 * v26
+    v1 = v24 * v1
+    v1 = v26 + v1
+    v1 = v20 + v1
+    v1 = v1 * v29
+    v28 = v31 * v28
+    v28 = v1 + v28
+    return v32, v33, v30, v28, v29
+end
+
+-- Corkscrew
+fields[46] = function(t, phase, radius, depth, spin)
+    local v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31, v32, v33, v34
+    -- Emitter
+    v1 = t * 0.67
+    v1 = v1 * spin
+    v1 = phase + v1
+    v2 = sin(phase)
+    v2 = 738 * v2
+    v1 = 4 * v1
+    v3 = sin(v1)
+    v4 = 226 * v3
+    v1 = cos(v1)
+    v5 = 307 * v1
+    -- Spatial displacement
+    v6 = 0.005 * v2
+    v7 = 0.008 * v4
+    v8 = 0.65 * t
+    v7 = v6 + v7
+    v8 = v7 + v8
+    v8 = v8 + 32.85
+    v7 = 0.007 * v5
+    v6 = -0.006 * v2
+    v9 = -0.84 * t
+    v10 = 2 * depth
+    v6 = v7 + v6
+    v9 = v6 + v9
+    v10 = v9 + v10
+    v9 = 0.009 * v4
+    v6 = 0.005 * v5
+    v7 = 0.4 * t
+    v6 = v9 + v6
+    v7 = v6 + v7
+    v7 = v7 + 32.85
+    v6 = 0.58 * depth
+    v6 = 0.42 + v6
+    v6 = 10 * v6
+    v9 = sin(v8)
+    v11 = cos(v10)
+    v12 = v9 - v11
+    v12 = v6 * v12
+    v12 = v2 + v12
+    v10 = sin(v10)
+    v2 = cos(v7)
+    v13 = v10 - v2
+    v13 = v6 * v13
+    v13 = v4 + v13
+    v7 = sin(v7)
+    v8 = cos(v8)
+    v4 = v7 - v8
+    v4 = v6 * v4
+    v4 = v5 + v4
+    -- Camera pitch, yaw and roll
+    v5 = 0.29 * t
+    v5 = 32.85 + v5
+    v14 = sin(v5)
+    v14 = 0.095 * v14
+    v15 = 0.33 * t
+    v15 = 32.85 + v15
+    v16 = cos(v15)
+    v16 = 0.11 * v16
+    v17 = 0.49 * t
+    v17 = 32.85 + v17
+    v18 = sin(v17)
+    v18 = 0.057 * v18
+    v18 = 0.21 + v18
+    v19 = cos(v14)
+    v20 = v13 * v19
+    v14 = sin(v14)
+    v21 = v4 * v14
+    v21 = v20 - v21
+    v20 = v13 * v14
+    v22 = v4 * v19
+    v22 = v20 + v22
+    v20 = cos(v16)
+    v23 = v12 * v20
+    v16 = sin(v16)
+    v24 = v22 * v16
+    v24 = v23 - v24
+    v23 = v12 * v16
+    v25 = v22 * v20
+    v25 = v23 + v25
+    v23 = cos(v18)
+    v26 = v24 * v23
+    v18 = sin(v18)
+    v27 = v21 * v18
+    v27 = v26 - v27
+    v26 = v24 * v18
+    v28 = v21 * v23
+    v28 = v26 + v28
+    -- Projection
+    v25 = 1560 - v25
+    v26 = 1560 / v25
+    v29 = v27 * v26
+    v30 = v28 * v26
+    -- Analytic velocity through the projection
+    v31 = 0.67 * spin
+    v31 = 4 * v31
+    v1 = v1 * v31
+    v1 = 226 * v1
+    v32 = 0.008 * v1
+    v32 = v32 + 0.65
+    v8 = v8 * v32
+    v3 = -1 * v3
+    v31 = v3 * v31
+    v31 = 307 * v31
+    v3 = 0.007 * v31
+    v3 = v3 + -0.84
+    v10 = -1 * v10
+    v10 = v10 * v3
+    v10 = v8 - v10
+    v10 = v6 * v10
+    v15 = sin(v15)
+    v15 = -1 * v15
+    v15 = v15 * 0.33
+    v15 = 0.11 * v15
+    v8 = -1 * v16
+    v8 = v8 * v15
+    v33 = v10 * v20
+    v34 = v12 * v8
+    v34 = v33 + v34
+    v3 = v11 * v3
+    v11 = 0.009 * v1
+    v33 = 0.005 * v31
+    v33 = v11 + v33
+    v33 = v33 + 0.4
+    v7 = -1 * v7
+    v7 = v7 * v33
+    v7 = v3 - v7
+    v7 = v6 * v7
+    v7 = v1 + v7
+    v5 = cos(v5)
+    v5 = v5 * 0.29
+    v5 = 0.095 * v5
+    v1 = v19 * v5
+    v3 = v7 * v14
+    v11 = v13 * v1
+    v11 = v3 + v11
+    v33 = v2 * v33
+    v9 = -1 * v9
+    v32 = v9 * v32
+    v32 = v33 - v32
+    v32 = v6 * v32
+    v32 = v31 + v32
+    v31 = -1 * v14
+    v5 = v31 * v5
+    v31 = v32 * v19
+    v6 = v4 * v5
+    v6 = v31 + v6
+    v6 = v11 + v6
+    v15 = v20 * v15
+    v11 = v6 * v16
+    v31 = v22 * v15
+    v31 = v11 + v31
+    v31 = v34 - v31
+    v17 = cos(v17)
+    v17 = v17 * 0.49
+    v17 = 0.057 * v17
+    v34 = -1 * v18
+    v34 = v34 * v17
+    v11 = v31 * v23
+    v33 = v24 * v34
+    v33 = v11 + v33
+    v19 = v7 * v19
+    v5 = v13 * v5
+    v5 = v19 + v5
+    v14 = v32 * v14
+    v1 = v4 * v1
+    v1 = v14 + v1
+    v1 = v5 - v1
+    v17 = v23 * v17
+    v5 = v1 * v18
+    v14 = v21 * v17
+    v14 = v5 + v14
+    v14 = v33 - v14
+    v16 = v10 * v16
+    v15 = v12 * v15
+    v15 = v16 + v15
+    v20 = v6 * v20
+    v8 = v22 * v8
+    v8 = v20 + v8
+    v8 = v15 + v8
+    v8 = 0 - v8
+    v8 = v26 * v8
+    v8 = 0 - v8
+    v25 = v8 / v25
+    v14 = v14 * v26
+    v27 = v27 * v25
+    v27 = v14 + v27
+    v18 = v31 * v18
+    v17 = v24 * v17
+    v17 = v18 + v17
+    v23 = v1 * v23
+    v34 = v21 * v34
+    v34 = v23 + v34
+    v34 = v17 + v34
+    v34 = v34 * v26
+    v25 = v28 * v25
+    v25 = v34 + v25
+    return v29, v30, v27, v25, v26
+end
+assemble(fields,fieldNames)
