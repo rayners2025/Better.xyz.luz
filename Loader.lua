@@ -13,6 +13,8 @@ local Config = {
     successHold = 1.3,
     errorHold = 5,
     displayOrder = 1000,
+    quality = "auto", -- "auto", "high" or "low"
+    fxRate = 30,      -- updates per second for background effects
 }
 
 local Players = game:GetService("Players")
@@ -28,6 +30,10 @@ local stale = parent:FindFirstChild(guiName)
 if stale then stale:Destroy() end
 
 local rgb, px, clock = Color3.fromRGB, UDim2.fromOffset, os.clock
+local LOW = Config.quality == "low"
+    or (Config.quality == "auto" and Input.TouchEnabled and not Input.MouseEnabled)
+if LOW then Config.blur = 0 end
+
 local C = {
     night = rgb(7,3,16), violet = rgb(155,70,255), deep = rgb(88,22,230),
     lilac = rgb(214,180,255), white = rgb(255,255,255), quiet = rgb(158,142,190),
@@ -178,7 +184,7 @@ local function scan(polys, height, step, emit)
 end
 
 local rng = Random.new(1037)
-local slices, ROW = {}, 3
+local slices, ROW = {}, LOW and 5 or 4
 for index, path in ipairs(paths) do
     local polys = flatten(path, function(a, b) return (a - 291) * .6, (b - 246) * .6 end)
     scan(polys, 197, ROW, function(hx, hy, w, row)
@@ -233,9 +239,9 @@ for i = 1, 10 do
     local accent = i > 6
     letters[i] = {
         x = x, delay = 1.05 + i * .065,
-        cyan = build(polys, x, 7, C.cyan, C.cyan),
-        magenta = build(polys, x, 7, C.magenta, C.magenta),
-        main = build(polys, x, 3, accent and C.lilac or C.white, accent and C.deep or C.lilac),
+        cyan = build(polys, x, 9, C.cyan, C.cyan),
+        magenta = build(polys, x, 9, C.magenta, C.magenta),
+        main = build(polys, x, LOW and 5 or 4, accent and C.lilac or C.white, accent and C.deep or C.lilac),
     }
     letters[i].main.holder.ZIndex = 7
 end
@@ -305,12 +311,15 @@ local tiltX, tiltY = 0, 0
 -- If one errors it is hidden and warned about, and the intro carries on.
 -- Turn any of them off here.
 local EFFECTS = {
-    nebula = true, aurora = true, rays = true, starfield = true, grid = true,
-    hexfield = true, portal = true, orbits = true, ticks = true, helix = true,
-    rain = true, visualizer = true, radar = true, bootlog = true, brackets = true,
-    comets = true, lightning = true, debris = true, confetti = true, fireworks = true,
-    glitch = true, cursor = true, ripples = true, scanlines = true, vignette = true,
-    snow = os.date("*t").month == 12,
+    -- the curated look
+    nebula = true, rays = true, starfield = true, grid = true, portal = true,
+    orbits = not LOW, ticks = true, visualizer = not LOW, bootlog = true,
+    brackets = true, comets = not LOW, lightning = true, debris = true,
+    confetti = true, fireworks = true, glitch = true, cursor = true,
+    ripples = true, vignette = true, snow = os.date("*t").month == 12,
+    -- heavy or busy: off unless you want them
+    aurora = false, hexfield = false, helix = false, rain = false,
+    radar = false, scanlines = false,
 }
 
 local FX = (function()
@@ -318,9 +327,12 @@ local FX = (function()
     local active = {}
 
     ------------------------------------------------------------- helpers
+    -- cache in Lua and step in 2% increments to avoid needless property writes
+    local written = setmetatable({}, {__mode = "k"})
     local function set(item, opacity)
-        local goal = 1 - math.clamp(opacity, 0, 1)
-        if item.BackgroundTransparency ~= goal then
+        local goal = 1 - math.floor(math.clamp(opacity, 0, 1) * 50 + .5) / 50
+        if written[item] ~= goal then
+            written[item] = goal
             item.BackgroundTransparency = goal
         end
     end
@@ -484,7 +496,7 @@ local FX = (function()
     -- stars fly out of the centre, fast on entry, then cruising
     register("starfield", 2, function(holder)
         local stars = {}
-        for i = 1, 90 do
+        for i = 1, LOW and 24 or 48 do
             stars[i] = {
                 item = box(holder, 2, 2, i % 7 == 0 and C.cyan or C.white),
                 angle = random(0, TAU), depth = random(0, 1), pace = random(.6, 1.4),
@@ -677,8 +689,8 @@ local FX = (function()
     ------------------------------------------------------------- visualizer
     register("visualizer", 3, function(holder)
         local bars = {}
-        for i = 1, 64 do
-            local bar = frame(holder, 80 + (i - 1) * 20, 808, 12, 2, C.violet, 1)
+        for i = 1, 40 do
+            local bar = frame(holder, 80 + (i - 1) * 32.4, 808, 18, 2, C.violet, 1)
             bar.AnchorPoint = Vector2.new(0, 1)
             bars[i] = {item = bar, level = 0}
         end
@@ -688,9 +700,9 @@ local FX = (function()
             for i, bar in ipairs(bars) do
                 local noise = math.noise(i * .19, ctx.real * 2.2, 0) + .5
                 local goal = 4 + noise * 46 + beat * 14 * math.sin(i * .3) ^ 2
-                    + kick * 90 * math.sin(i / 64 * math.pi)
+                    + kick * 90 * math.sin(i / 40 * math.pi)
                 bar.level = bar.level + (goal - bar.level) * (1 - math.exp(-ctx.dt * 16))
-                bar.item.Size = px(12, bar.level)
+                bar.item.Size = px(18, bar.level)
                 bar.item.BackgroundColor3 = C.deep:Lerp(C.lilac, math.clamp(bar.level / 90, 0, 1))
                 set(bar.item, .5 * ctx.show)
             end
@@ -851,6 +863,8 @@ local FX = (function()
             local moment = state.failedAt or state.burstAt
             local age = moment and (ctx.now - moment) or ctx.burst
             local live = age >= 0 and age < .55
+            holder.Visible = live
+            if not live then return end
             timer_ = timer_ + ctx.dt
             if live and (timer_ > .05 or moment ~= lastMoment or not bolts[1].points[0]) then
                 timer_, lastMoment = 0, moment
@@ -878,8 +892,8 @@ local FX = (function()
     -- chunks blasted out at impact that bounce on the floor
     register("debris", 9, function(holder)
         local chunks = {}
-        for i = 1, 40 do
-            local size = random(4, 13)
+        for i = 1, LOW and 12 or 24 do
+            local size = random(5, 14)
             chunks[i] = {item = box(holder, size, size, pick(palette)), size = size}
         end
         local function reset()
@@ -895,7 +909,8 @@ local FX = (function()
                 fired = true
                 reset()
             end
-            if not fired then return end
+            holder.Visible = fired and ctx.burst < 3
+            if not holder.Visible then return end
             for _, c in ipairs(chunks) do
                 c.life = c.life + ctx.dt
                 c.vy = c.vy + 1400 * ctx.dt
@@ -914,7 +929,7 @@ local FX = (function()
     ------------------------------------------------------------- confetti
     register("confetti", 9, function(holder)
         local pieces = {}
-        for i = 1, 70 do
+        for i = 1, LOW and 24 or 44 do
             pieces[i] = {
                 item = box(holder, 10, 6, pick(palette)),
                 side = i % 2 == 0 and 1 or -1,
@@ -924,6 +939,8 @@ local FX = (function()
         end
         return function(ctx)
             local age = state.done and state.burstAt and (ctx.now - state.burstAt) or -1
+            holder.Visible = age >= 0 and age < 2.2
+            if not holder.Visible then return end
             for _, p in ipairs(pieces) do
                 if age < 0 then
                     set(p.item, 0)
@@ -944,9 +961,9 @@ local FX = (function()
     -- launches on success, or press F for more
     register("fireworks", 9, function(holder)
         local shells, nextShell = {}, 1
-        for i = 1, 6 do
+        for i = 1, 3 do
             local sparks_ = {}
-            for s = 1, 28 do sparks_[s] = box(holder, 8, 3, C.white) end
+            for s = 1, 20 do sparks_[s] = box(holder, 8, 3, C.white) end
             shells[i] = {sparks = sparks_, born = -100, x = 0, y = 0}
         end
         local function fire(x, y, delay)
@@ -965,8 +982,14 @@ local FX = (function()
         return function(ctx)
             if state.done and not celebrated then
                 celebrated = true
-                for i = 1, 5 do fire(random(220, 1220), random(90, 340), i * .16) end
+                for i = 1, 3 do fire(random(220, 1220), random(90, 340), i * .16) end
             end
+            local busy = false
+            for _, shell in ipairs(shells) do
+                if ctx.now - shell.born < 1.3 then busy = true end
+            end
+            holder.Visible = busy
+            if not busy then return end
             for _, shell in ipairs(shells) do
                 local age = ctx.now - shell.born
                 for s, spark in ipairs(shell.sparks) do
@@ -996,6 +1019,8 @@ local FX = (function()
         return function(ctx)
             local age = state.failedAt and (ctx.now - state.failedAt) or -1
             local burstOn = age >= 0 and (age < .6 or (age % 1.7) < .12)
+            holder.Visible = burstOn
+            if not burstOn then return end
             tick = tick + ctx.dt
             if burstOn and tick > .06 then
                 tick = 0
@@ -1014,7 +1039,7 @@ local FX = (function()
     -- only registers in December
     register("snow", 9, function(holder)
         local flakes = {}
-        for i = 1, 70 do
+        for i = 1, LOW and 18 or 36 do
             local size = random(2, 7)
             flakes[i] = {
                 item = dot(holder, size, C.white), size = size,
@@ -1116,6 +1141,8 @@ local FX = (function()
 
     ------------------------------------------------------------- runtime
     -- if frames run long, drop effects one at a time until they recover
+    local FAST = {cursor = true, debris = true, confetti = true, lightning = true}
+    local pending = 0
     local slow, shed = 0, {
         "scanlines", "rain", "hexfield", "aurora", "snow", "starfield",
         "helix", "visualizer", "orbits", "debris", "confetti",
@@ -1143,8 +1170,15 @@ local FX = (function()
             slow = 0
             drop()
         end
+        local frameTime = ctx.dt
+        pending = pending + frameTime
+        local tickNow = pending >= 1 / Config.fxRate - .002
+        local elapsed = math.min(pending, .1)
+        if tickNow then pending = 0 end
         for i = #active, 1, -1 do
             local effect = active[i]
+            if not (tickNow or FAST[effect.name]) then continue end
+            ctx.dt = FAST[effect.name] and frameTime or elapsed
             local ok, err = pcall(effect.update, ctx)
             if not ok then
                 warn("[Better.xyz] effect disabled: " .. effect.name .. " " .. tostring(err))
@@ -1178,11 +1212,18 @@ local function render(dt)
     local sweep = ((t - 1.9) % 2.8) * 700
     for _, s in ipairs(slices) do
         local u = out((t - s.delay) / .55)
-        local away = (1 - u) * s.reach + gone * s.reach
-        s.item.Position = px(s.x + s.side * away, s.y)
-        s.item.BackgroundTransparency = 1 - u * (1 - leave)
+        local resting = u >= 1 and leave == 0
+        if not (resting and s.resting) then
+            s.resting = resting
+            local away = (1 - u) * s.reach + gone * s.reach
+            s.item.Position = px(s.x + s.side * away, s.y)
+            s.item.BackgroundTransparency = 1 - u * (1 - leave)
+        end
         local shine = t > 1.9 and clamp(1 - math.abs((s.x - 540) + (s.y - 187) - sweep) / 55) or 0
-        s.item.BackgroundColor3 = s.color:Lerp(C.white, shine)
+        if shine ~= s.shine then
+            s.shine = shine
+            s.item.BackgroundColor3 = s.color:Lerp(C.white, shine)
+        end
     end
 
     -- letters drop with overshoot and colour split
@@ -1222,14 +1263,15 @@ local function render(dt)
     end
     stage.Position = UDim2.new(.5, math.sin(burst * 80) * shake - tiltX * 18,
         .5, math.cos(burst * 97) * shake - tiltY * 12)
-    for _, p in ipairs(sparks) do
+    local sparking = hit and burst < 1.5
+    for _, p in ipairs(sparking and sparks or {}) do
         local travel = p.speed * (1 - math.exp(-math.max(0, burst) * 3.2)) / 3.2
         local speed = p.speed * math.exp(-math.max(0, burst) * 3.2)
         p.item.Position = px(720 + math.cos(p.angle) * travel,
             285 + math.sin(p.angle) * travel * .65 + 90 * burst * burst)
         p.item.Rotation = math.deg(math.atan2(math.sin(p.angle) * .65, math.cos(p.angle)))
         p.item.Size = px(3 + speed * .045, 2)
-        p.item.BackgroundTransparency = hit and clamp(burst / 1.1 + leave) or 1
+        p.item.BackgroundTransparency = clamp(burst / 1.1 + leave)
     end
     for _, e in ipairs(embers) do
         e.item.Position = px(e.x + math.sin(real + e.phase) * 24 + tiltX * e.speed,
