@@ -1,16 +1,24 @@
--- better.xyz / ECLIPSE
--- LocalScript for StarterPlayerScripts. Self-contained visual demo.
+-- better.xyz / AFTERGLOW v7 - standalone fullscreen intro (Roblox, Luau)
+-- Select "custom" in LuaProt's notification settings.
+-- PREVIEW works as a Studio LocalScript and never calls the network.
+-- Preview cases: success, fast, offline, compile, runtime, timeout.
+local PREVIEW = false
+local PREVIEW_CASE = "success"
 local MOTION = true
 
 local Config = {
+    url = "https://luaprot.net/api/v3/loaders/get/06685540002824945767",
     blur = 0,          -- try 8 for soft focus; costs GPU
-    backgroundTransparency = .035,
+    backgroundTransparency = .16,
+    timeout = 30,
     slowAfter = 7,
     introLength = 2.6,
+    loaderDelay = 1.8, -- hold compile/run until the logo has assembled
     successHold = 1.3,
     errorHold = 5,
     displayOrder = 1000,
     quality = "auto", -- "auto", "high" or "low"
+    theme = "matrix", -- "matrix" (green) or "afterglow" (your purple)
 }
 
 local Players = game:GetService("Players")
@@ -18,7 +26,7 @@ local RunService = game:GetService("RunService")
 local Input = game:GetService("UserInputService")
 local player = assert(Players.LocalPlayer, "Better.xyz needs a client")
 local parent = player:WaitForChild("PlayerGui")
-local env = {}
+local env = (getgenv and getgenv()) or _G
 local slot, guiName = "BetterXYZ_OrbitCleanup", "BetterXYZ_Loading"
 
 if type(env[slot]) == "function" then env[slot]() end
@@ -31,21 +39,28 @@ local LOW = Config.quality == "low"
 if LOW then Config.blur = 0 end
 
 local C = {
-    night = rgb(7,3,16), violet = rgb(165,85,255), deep = rgb(106,38,213),
+    night = rgb(7,3,16), violet = rgb(155,70,255), deep = rgb(88,22,230),
     lilac = rgb(214,180,255), white = rgb(255,255,255), quiet = rgb(158,142,190),
     cyan = rgb(80,230,255), magenta = rgb(255,60,185), warn = rgb(255,105,128),
     track = rgb(52,32,84),
 }
 
+if Config.theme == "matrix" then
+    C.night, C.violet, C.deep = rgb(0,6,2), rgb(0,215,90), rgb(0,100,45)
+    C.lilac, C.quiet, C.track = rgb(150,255,185), rgb(80,160,105), rgb(12,58,30)
+end
 
 local state = {
     started = clock(), step = 0, closed = false, finished = false,
-    building = true, connections = {},
+    building = true, connections = {}, previous = env.LP_CUSTOM_LOADER,
 }
-local shutdown
+local callback, shutdown
 
 local function connect(signal, fn)
     table.insert(state.connections, signal:Connect(fn))
+end
+local function detach()
+    if env.LP_CUSTOM_LOADER == callback then env.LP_CUSTOM_LOADER = state.previous end
 end
 local function create(kind, holder, props)
     local item = Instance.new(kind)
@@ -62,6 +77,7 @@ local gui = create("ScreenGui", parent, {
 local function cleanup()
     if state.closed then return end
     state.closed = true
+    detach()
     for _, link in ipairs(state.connections) do link:Disconnect() end
     if state.blur then state.blur:Destroy() end
     if env[slot] == shutdown then env[slot] = nil end
@@ -115,9 +131,6 @@ end
 
 local aura = frame(stage, 0, 130, 1440, 520, C.deep, 1)
 fade(aura, 90, edges)
-aura.Parent=backdrop
-aura.Size=UDim2.fromScale(1,.82)
-aura.Position=UDim2.fromScale(0,.02)
 local beam = frame(stage, 720, 405, 0, 3, C.lilac, 0, 5)
 beam.AnchorPoint = Vector2.new(.5, .5)
 fade(beam, 0, edges)
@@ -280,7 +293,7 @@ for i = 1, 3 do
 end
 local status = text(stage, 270, 634, 900, 44, 24, C.lilac, "")
 local timer = text(stage, 1100, 44, 270, 36, 20, C.quiet, "0.0 s")
-local tag = text(stage, 70, 44, 300, 36, 20, C.quiet, "BETTER  /  XYZ")
+local tag = text(stage, 70, 44, 300, 36, 20, C.quiet, PREVIEW and "Preview" or "better.xyz")
 tag.TextXAlignment = Enum.TextXAlignment.Left
 timer.TextXAlignment = Enum.TextXAlignment.Right
 
@@ -304,95 +317,105 @@ local function back(v)
 end
 
 local IMPACT = 1.15
--- Violet eclipse
-local tau = 2 * math.pi
-local center = Vector2.new(.5,.5)
-local function spark(x,y,w,h,color,z)
-    local f = frame(stage,x,y,w,h,color,1,z)
-    f.AnchorPoint = center
-    return f
+----------------------------------------------------------------- terminal layer
+-- All text objects: about 20 instances in total, redrawn 15 times a second.
+local mono = Font.fromEnum(Enum.Font.Code)
+local function term(holder, x, y, w, h, size, color, align)
+    local item = text(holder, x, y, w, h, size, color, "")
+    item.FontFace = mono
+    item.TextXAlignment = align or Enum.TextXAlignment.Left
+    item.TextYAlignment = Enum.TextYAlignment.Top
+    return item
 end
-local function halo(d,color,weight)
-    local f = spark(720,285,d,d,C.night,2)
-    create("UICorner",f,{CornerRadius=UDim.new(.5,0)})
-    return {f,create("UIStroke",f,{Color=color,Thickness=weight,Transparency=1})}
-end
-local circles = {halo(296,C.violet,2),halo(338,C.lilac,1),halo(370,C.violet,1)}
-local stars, comets, ticks, bars = {}, {}, {}, {}
-for i=1,LOW and 20 or 74 do
-    local r = rng:NextNumber(1.5,5)
-    local p = spark(0,0,r,r,i%3==0 and C.white or C.lilac,2)
-    p.Rotation = 45
-    stars[i]={p,rng:NextNumber(0,1440),rng:NextNumber(0,810),r}
-end
-for i=1,LOW and 2 or 4 do
-    local trail={}
-    for j=1,LOW and 4 or 12 do
-        local f=spark(0,0,10-j*.65,10-j*.65,j==1 and C.white or C.violet,3)
-        create("UICorner",f,{CornerRadius=UDim.new(.5,0)})
-        trail[j]=f
+
+local GLYPHS = "01ABCDEF#$%&*+=<>/?"
+local function noise(n)
+    local out_ = table.create(n)
+    for i = 1, n do
+        local k = rng:NextInteger(1, #GLYPHS)
+        out_[i] = GLYPHS:sub(k, k)
     end
-    comets[i]=trail
+    return table.concat(out_)
 end
-for i=1,LOW and 24 or 60 do
-    ticks[i]=spark(0,0,i%5==0 and 12 or 4,2,C.lilac,3)
+local function column()
+    local rows = table.create(16)
+    for i = 1, 16 do rows[i] = noise(1) end
+    return table.concat(rows, "\n")
 end
-for i=1,21 do
-    bars[i]=spark(720+(i-11)*9,731,4,4,C.violet,4)
+
+local rain = {}
+for i = 1, LOW and 8 or 14 do
+    local half = (LOW and 8 or 14) / 2
+    local x = i <= half and (i - 1) * 46 + 24 or 1416 - (i - half) * 46
+    local item = term(stage, x, 0, 20, 340, 18, C.violet, Enum.TextXAlignment.Center)
+    item.ZIndex = 1
+    create("UIGradient", item, {Rotation = 90, Transparency = NumberSequence.new(1, 0)})
+    item.Text = column()
+    rain[i] = {item = item, x = x, y = rng:NextNumber(0, 1100), speed = rng:NextNumber(110, 260)}
 end
-local streak=spark(720,585,210,5,C.white,6)
-fade(streak,0,edges)
-local bloom=spark(720,285,1330,86,C.violet,2)
-fade(bloom,0,edges)
-local title=text(stage,360,42,720,40,18,C.lilac,"E  C  L  I  P  S  E")
-local lastFX=-1
-local function eclipse(t,show,burst,leave)
-    if LOW and leave==0 and t-lastFX<1/30 then return end
-    lastFX=t
-    local rise=out((t-.12)/1.1)
-    local kick=MOTION and burst>=0 and math.exp(-burst*4) or 0
-    local alpha=show*rise
-    title.TextTransparency=1-alpha*.85
-    title.Position=px(360,42-24*(1-rise))
-    bloom.Size=px(1330*rise,2+90*kick)
-    bloom.BackgroundTransparency=1-alpha*(.14+.25*kick)
-    local scanTime=((t-1.5)%2.5)/2.5
-    streak.Position=px(320+800*scanTime,585)
-    streak.BackgroundTransparency=1-alpha*out((t-1.5)/.5)*math.sin(math.pi*scanTime)^2
-    for i,p in ipairs(stars) do
-        local x=p[2]+16*math.sin(t*.55+i)
-        local y=(p[3]-t*p[4]*6)%810
-        local stretch=1+.2*kick+leave*.5
-        p[1].Position=px(720+(x-720)*stretch,285+(y-285)*stretch)
-        local dim=clamp((math.abs(x-720)-390)/190)
-        p[1].BackgroundTransparency=1-alpha*(.25+.75*dim)*(.42+.36*math.sin(i+t*p[4]*.6))
+
+local panel = frame(stage, 40, 626, 420, 156, C.night, 1, 5)
+local border = create("UIStroke", panel, {Color = C.violet, Thickness = 1, Transparency = 1})
+local console = term(panel, 12, 10, 396, 140, 16, C.lilac)
+local dump = term(stage, 1090, 660, 320, 120, 15, C.quiet, Enum.TextXAlignment.Right)
+local readout = term(stage, 470, 638, 500, 34, 24, C.lilac, Enum.TextXAlignment.Center)
+local verdict = term(stage, 370, 682, 700, 50, 40, C.white, Enum.TextXAlignment.Center)
+status.Visible = false -- the readout decrypts whatever status says
+
+local history, seen, typed, shownAt = {}, "", 0, 0
+local lastDraw, frameCount = 0, 0
+local function hacker(t, real, show)
+    local now = clock()
+    if now - lastDraw < 1 / 15 then return end
+    local step = math.min(now - lastDraw, .1)
+    lastDraw, frameCount = now, frameCount + 1
+
+    for i, r in ipairs(rain) do
+        r.item.Position = px(r.x, (r.y + (MOTION and real or 0) * r.speed) % 1150 - 340)
+        r.item.TextTransparency = 1 - .38 * show
+        if (frameCount + i) % 5 == 0 then r.item.Text = column() end
     end
-    for i,c in ipairs(circles) do
-        local d=({296,338,370})[i]*(rise+.035*math.sin(t*1.7+i)+kick*.18+leave*.4)
-        d=math.max(1,d)
-        c[1].Size=px(d,d)
-        c[2].Transparency=1-alpha*(.11+.16/i+.28*kick)
+
+    local hud = clamp((t - 1.2) / .4) * show
+    if status.Text ~= seen then
+        seen, shownAt, typed = status.Text, now, 0
+        history[#history + 1] = string.format("[%05.2f] %s", real, seen)
+        if #history > 5 then table.remove(history, 1) end
     end
-    for i,f in ipairs(ticks) do
-        local a=i*tau/#ticks+t*.13
-        local r=(196+5*math.sin(4*a-t*2)+kick*70)*rise
-        f.Position=px(720+r*math.cos(a),285+r*math.sin(a))
-        f.Rotation=math.deg(a)
-        f.BackgroundTransparency=1-alpha*(.32+.25*math.cos(a*3-t*3))
+    typed = typed + step * 70
+    local locked = math.floor((now - shownAt) * 40)
+    readout.Text = locked >= #seen and seen or seen:sub(1, locked) .. noise(#seen - locked)
+    readout.TextColor3 = status.TextColor3
+    readout.TextTransparency = 1 - hud
+
+    local lines = {}
+    for i, value in ipairs(history) do
+        lines[i] = "> " .. (i == #history and value:sub(1, math.floor(typed)) or value)
     end
-    for i,trail in ipairs(comets) do
-        local dir=i%2==1 and 1 or -1
-        for j,f in ipairs(trail) do
-            local a=i*2.4+dir*(t*(.72+i*.16)-j*.039)
-            local r=(139+i*10+kick*40)*rise
-            f.Position=px(720+r*math.cos(a),285+r*math.sin(a))
-            f.BackgroundTransparency=1-alpha*(1-(j-1)/#trail)^2
+    lines[#lines + 1] = frameCount % 8 < 4 and "> _" or ">"
+    console.Text = table.concat(lines, "\n")
+    console.TextTransparency = 1 - hud
+    panel.BackgroundTransparency = 1 - .55 * hud
+    border.Transparency = 1 - .6 * hud
+
+    if frameCount % 3 == 0 and not state.finished then
+        local rows = {}
+        for i = 1, 6 do
+            rows[i] = string.format("0x%04X  %02X %02X %02X %02X", rng:NextInteger(0, 65535),
+                rng:NextInteger(0, 255), rng:NextInteger(0, 255),
+                rng:NextInteger(0, 255), rng:NextInteger(0, 255))
         end
+        dump.Text = table.concat(rows, "\n")
     end
-    for i,f in ipairs(bars) do
-        local amp=1-math.abs(i-11)/11
-        f.Size=px(4,4+amp*(23*math.sin(t*4-i*.41)^2+26*kick))
-        f.BackgroundTransparency=1-alpha*out((t-1.45)/.6)*(.35+.6*amp)
+    dump.TextTransparency = 1 - .7 * hud
+
+    if state.done or state.failed then
+        verdict.Text = state.failed and "[ ACCESS DENIED ]"
+            or (PREVIEW and "[ PREVIEW OK ]" or "[ ACCESS GRANTED ]")
+        verdict.TextColor3 = state.failed and C.warn or C.white
+        local moment = state.failedAt or state.burstAt
+        local blink = now - moment > .5 or frameCount % 2 == 0
+        verdict.TextTransparency = blink and 1 - show or 1
     end
 end
 
@@ -408,7 +431,7 @@ local function render(dt)
 
     backdrop.BackgroundTransparency = 1 - (1 - Config.backgroundTransparency) * show
     if state.blur then state.blur.Size = Config.blur * show end
-    aura.BackgroundTransparency = 1 - (.30 + .07 * math.sin(t * 2)) * show
+    aura.BackgroundTransparency = 1 - (.25 + .05 * math.sin(real * 2)) * show
 
     -- beam draws, then thins into an underline
     local settle = out((t - .9) / .6)
@@ -437,35 +460,35 @@ local function render(dt)
     local glitch = 0
     if state.failed then
         local age = now - state.failedAt
-        glitch = MOTION and age < .5 and math.sin(age * 90) * 14 * (1 - age * 2) or 0
+        glitch = age < .5 and math.sin(age * 90) * 14 * (1 - age * 2) or 0
     end
     for i, l in ipairs(letters) do
         local age = t - l.delay
         local u = clamp(age / .5)
         local y = 425 - 90 * (1 - back(u)) - gone * (90 + i * 14)
         local alpha = clamp(age / .18) * (1 - leave)
-        l.main.holder.Position = px(l.x + glitch + (i-5.5)*25*(1-out(u)), y + (MOTION and 3*math.sin(t*2.2-i*.4)*u or 0))
+        l.main.holder.Position = px(l.x + glitch, y)
         setAlpha(l.main, alpha)
     end
 
     -- impact: flash, shockwave, shake
     local burst = state.burstAt and (now - state.burstAt) or (t - IMPACT)
     local hit = MOTION and burst >= 0
-    flash.BackgroundTransparency = hit and 1 - .095 * math.max(0, 1 - burst / .22) or 1
+    flash.BackgroundTransparency = hit and 1 - .28 * math.max(0, 1 - burst / .22) or 1
     local wave = out(burst / .8)
     ring.Size = px(1100 * wave, 1100 * wave)
     stroke.Transparency = hit and clamp(burst / .8) or 1
-    local shake = hit and 3 * math.exp(-burst * 9) or 0
+    local shake = hit and 14 * math.exp(-burst * 9) or 0
     stage.Position = UDim2.new(.5, math.sin(burst * 80) * shake,
         .5, math.cos(burst * 97) * shake)
-    eclipse(t,show,burst,leave)
+    hacker(t, real, show)
 
     -- real loader stages, one segment each
     local hud = clamp((t - 1.4) / .4) * (1 - leave)
     for i, seg in ipairs(segments) do
         local goal = 0
         if state.done or i < state.step then goal = 1
-        elseif i == state.step then goal = state.failed and .25 or .35 + .3 * math.sin(t * 3)^2 end
+        elseif i == state.step then goal = state.failed and .25 or .35 + .3 * math.sin(real * 3)^2 end
         seg.value = seg.value + (goal - seg.value) * (1 - math.exp(-dt * 10))
         seg.fill.Size = px(148 * seg.value, 4)
         seg.fill.BackgroundColor3 = state.failed and C.warn or (state.done and C.lilac or C.violet)
@@ -478,7 +501,7 @@ local function render(dt)
         timer.Text = string.format("%.1f s", real)
         if state.step > 0 and not state.slow and now - state.changed >= Config.slowAfter then
             state.slow = true
-            status.Text = "Still loading"
+            status.Text = state.step == 1 and "Waiting for loader" or "Waiting for LuaProt"
         end
     end
 end
@@ -498,6 +521,7 @@ end
 local function finish(ok, message, seconds)
     if state.closed or state.finished then return end
     state.finished = true
+    detach()
     local wait = MOTION and math.max(0, Config.introLength - (clock() - state.started)) or 0
     task.delay(wait, function()
         if state.closed then return end
@@ -517,16 +541,72 @@ connect(Input.InputBegan, function(input)
     end
 end)
 
+local failures = {
+    offline = "Could not download loader",
+    compile = "Could not compile loader",
+    runtime = "Script stopped unexpectedly",
+    timeout = "Authentication timed out",
+    silent = "No reply. Check custom mode.",
+    client = "Unsupported client",
+}
+local function fail(reason) finish(false, failures[reason] or "Could not start") end
+
+-- LuaProt protocol: numeric 1 and 2 are stages; anything else numeric is elapsed seconds.
+callback = function(value)
+    if state.closed or state.finished then return end
+    if type(value) ~= "number" and type(value) ~= "string" then return end
+    local n = tonumber(value)
+    if not n or n ~= n or n < 0 or n == math.huge then return end
+    if value == 1 then advance(2, "Checking access")
+    elseif value == 2 then advance(3, "Connecting to LuaProt")
+    else finish(true, PREVIEW and "Preview complete" or "Authenticated", n) end
+end
+
+local function demo()
+    if PREVIEW_CASE == "fast" then callback(1) callback(2) callback(.09) return end
+    task.wait(1.6)
+    if PREVIEW_CASE == "offline" or PREVIEW_CASE == "compile" then fail(PREVIEW_CASE) return end
+    callback(1)
+    task.wait(1.2)
+    callback(2)
+    if PREVIEW_CASE == "timeout" then
+        task.wait(Config.slowAfter + 1.5)
+        fail("timeout")
+        return
+    end
+    task.wait(1.3)
+    if PREVIEW_CASE == "runtime" then fail("runtime") return end
+    callback(3.44)
+end
+
+local function launch()
+    if type(loadstring) ~= "function" then fail("client") return end
+    env.LP_CUSTOM_LOADER = callback
+    task.delay(Config.timeout, function()
+        fail(state.step == 1 and "silent" or "timeout")
+    end)
+    local downloaded, source = pcall(function() return game:HttpGet(Config.url) end)
+    if state.closed or state.finished then return end
+    if not downloaded or type(source) ~= "string" or source == "" then fail("offline") return end
+    log("Loader received")
+    local hold = MOTION and Config.loaderDelay - (clock() - state.started) or 0
+    if hold > 0 then task.wait(hold) end
+    if state.closed or state.finished then return end
+    local compiled, run = pcall(loadstring, source)
+    if not compiled or type(run) ~= "function" then fail("compile") return end
+    log("Starting LuaProt")
+    local ok, err = pcall(run)
+    if not ok then
+        fail("runtime")
+        warn("[Better.xyz] " .. tostring(err))
+    end
+end
+
 state.building = false
 if state.closed then return end
 stage.Visible = true
 state.started = clock()
-advance(1, "Starting up")
+advance(1, PREVIEW and "Preview" or "Starting up")
 connect(RunService.RenderStepped, render)
 render(0)
-task.wait(1.6)
-advance(2, "Preparing interface")
-task.wait(1.3)
-advance(3, "Finishing up")
-task.wait(1.4)
-finish(true, "Ready")
+if PREVIEW then demo() else launch() end
